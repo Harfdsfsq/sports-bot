@@ -34,7 +34,8 @@ def prioritize_selected(decisions):
     for key, decision in decisions.items():
         row = journal.get(key + "|opponent")
         if (row and row["status"] == "pending" and not row.get("market_filter_selected")
-                and decision["pick"]["reason"] == "selected"
+                and (decision["pick"]["reason"] == "selected"
+                     or (decision.get("price_gate") or {}).get("reason") == "selected")
                 and row["created_at"] == decision["created_at"] and row["kickoff"] == decision["kickoff"]):
             row["market_filter_selected"] = True
             changed = True

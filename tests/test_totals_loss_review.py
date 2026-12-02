@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.services.totals_loss_review import assess, run
+from app.services.totals_loss_review import assess, price_gate, run
 
 NOW = datetime(2026, 11, 18, 9, tzinfo=UTC)
 
@@ -88,3 +88,46 @@ def test_forward_comparison_preserves_refusals_and_counts_returns_separately():
     third = run(history, NOW + timedelta(hours=5))
     assert third["filtered"]["wins"] == 0 and third["filtered"]["pending"] == 1
     assert third["filtered_pending_reasons"] == {"provider_postponed": 1}
+
+
+def test_price_gate_can_reject_a_likely_outcome_and_accept_a_lower_probability_at_a_better_price():
+    cheap, value = fixture("cheap", support=True), fixture("value", support=False)
+    for row in (cheap, value):
+        row["picks"]["opponent"]["push"] = .2
+
+    cheap["picks"]["opponent"]["odds"] = 1.65
+    cheap["lines"][0]["books"][0]["quotes"]["over"]["price"] = 2.1
+    cheap["lines"][0]["books"][0]["quotes"]["under"]["price"] = 1.65
+    quotes = value["lines"][0]["books"][1]["quotes"]
+    quotes["over"]["price"], quotes["under"]["price"] = 1.7, 1.9
+    assert assess(cheap)["reason"] == "selected"
+    assert assess(value)["reason"] == "market_against_pick"
+    assert price_gate(cheap, assess(cheap), NOW)["reason"] == "nonpositive_reference_ev"
+    assert price_gate(value, assess(value), NOW)["reason"] == "selected"
+
+    review = {"protocol": "market-supported-totals-v1", "source_cohort": "cohort", "source_model_hash": "model",
+              "declared_at": (NOW - timedelta(hours=1)).isoformat(), "decisions": {}}
+    old = fixture("old", support=True)
+    old["created_at"] = (NOW - timedelta(seconds=2)).isoformat()
+    history = SimpleNamespace(data={"prospective_validation": {"cohort_id": "cohort", "code_hash": "model"},
+                                    "totals_loss_review": review, "priced_totals_trials": [old, cheap, value]},
+                              save=lambda: None)
+    first = run(history, NOW, closing_quotes={})["forward_price_gate"]
+    assert first["observed"] == 2 and first["price_filter"]["pending"] == first["previous_filter"]["pending"] == 1
+    quotes["under"]["price"] = 2.2
+    for row, total in ((cheap, 3), (value, 1)):
+        row.update(status="resolved", total=total, resolved_at=(NOW + timedelta(hours=3)).isoformat(),
+                   result_evidence={"provider_ids": {"sstats": [row["id"]]}})
+    later = run(history, NOW + timedelta(hours=4), closing_quotes={})["forward_price_gate"]
+    assert later["losses_avoided"] == later["added_by_price"]["wins"] == 1
+    assert later["wins_skipped"] == 0 and later["price_filter"]["wins"] == 1
+
+
+def test_price_gate_requires_both_sides_of_reference_to_be_fresh_at_decision():
+    row = fixture("A", support=True)
+    row["picks"]["opponent"]["push"] = 0.2
+    row["lines"][0]["books"][1]["quotes"]["over"]["observed_at"] = (NOW - timedelta(minutes=14)).isoformat()
+    pick = assess(row)
+    assert pick["reason"] == "selected"
+    assert price_gate(row, pick, NOW + timedelta(minutes=2))["reason"] == "missing_independent_quote"
+    assert price_gate(row, pick, NOW + timedelta(minutes=16))["reason"] == "entry_quote_expired"

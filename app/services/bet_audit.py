@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter, defaultdict
 from datetime import timedelta
 from html import escape
@@ -76,6 +77,7 @@ def audit(history, state, closing, now):
                        "context": row.get("provenance"), "line": line, "calibration": row.get("calibration"),
                        "model_hash": row.get("model_hash"), "pipeline_hash": row.get("pipeline_hash")},
             "decision": {"market": "totals", **pick, "model": "opponent", "model_probability": model,
+                         "forward_price_gate": decision.get("price_gate"),
                          "push_probability": original.get("push"), "model_ev": original.get("ev"),
                          "break_even": 1 / pick["odds"],
                          "reference_ev": (reference * pick["odds"] - 1) * (1 - (original.get("push") or 0))
@@ -149,8 +151,32 @@ def audit(history, state, closing, now):
         published_markets[case["decision"]["market"] or "unknown"].append(case)
     return {"created_at": now.isoformat(), "groups": {name: metrics(rows) for name, rows in groups.items()},
             "paper_cohort": review.get("source_cohort"), "paper_diagnostics": diagnostics,
-            "published_markets": {market: metrics(rows) for market, rows in published_markets.items()},
+            "published_markets": {
+                market: {**metrics(rows), "paired_calibration": paired_calibration(rows)}
+                for market, rows in published_markets.items()
+            },
             "cases": sorted(cases, key=lambda row: parse_time(row["kickoff"]) or now, reverse=True)}
+
+
+def paired_calibration(rows):
+    pairs = []
+    for row in rows:
+        outcome = row["after"]["status"]
+        pick = row["decision"]
+        model, market = pick.get("adjusted_probability"), pick.get("market_probability")
+        if outcome in {"won", "lost"} and all(
+            isinstance(value, (int, float)) and math.isfinite(value) and 0 <= value <= 1
+            for value in (model, market)
+        ):
+            pairs.append((model, market, int(outcome == "won")))
+    if not pairs:
+        return {"decisive_count": 0}
+    return {
+        "decisive_count": len(pairs), "model_mean": mean(p for p, _, _ in pairs),
+        "market_mean": mean(p for _, p, _ in pairs), "win_rate": mean(y for _, _, y in pairs),
+        "model_brier": mean((p - y) ** 2 for p, _, y in pairs),
+        "market_brier": mean((p - y) ** 2 for _, p, y in pairs),
+    }
 
 
 def metrics(rows):
@@ -193,8 +219,16 @@ def render(report):
                            ("reference_ev_nonnegative", "EV по независимой линии от нуля"),
                            ("over", "Тотал больше"), ("under", "Тотал меньше"))
     )
-    markets = "".join(f"<li><strong>{format_value(market)}</strong> · {count_line(stats)}</li>"
-                      for market, stats in sorted(report["published_markets"].items()))
+    markets = []
+    for market, stats in sorted(report["published_markets"].items()):
+        cal = stats["paired_calibration"]
+        comparison = (
+            f" · {cal['decisive_count']} исходов: модель {pct(cal['model_mean'], 100)}, "
+            f"рынок {pct(cal['market_mean'], 100)}, победы {pct(cal['win_rate'], 100)}. "
+            f"Brier модели {cal['model_brier']:.3f}, рынка {cal['market_brier']:.3f}."
+            if cal["decisive_count"] else ""
+        )
+        markets.append(f"<li><strong>{format_value(market)}</strong> · {count_line(stats)}{comparison}</li>")
     cards = []
     for case in report["cases"]:
         group, before, decision, after = (case[k] for k in ("group", "before", "decision", "after"))
@@ -207,6 +241,16 @@ def render(report):
             "market_against_pick": "Линия других букмекеров дала вероятность ниже 50%.",
         }
         explanation = reason_labels.get(reason, reason) if isinstance(reason, str) else " · ".join(reason or [])
+        gate = decision.get("forward_price_gate")
+        gate_labels = {
+            "selected": "Пройден тест цены входа", "nonpositive_reference_ev": "EV по независимой цене ≤ 0",
+            "missing_independent_quote": "Нет свежей независимой пары", "entry_quote_expired": "Цена входа устарела",
+            "missing_push_probability": "Нет оценки вероятности возврата",
+        }
+        gate_note = (
+            f"Проверка цены входа · {gate_labels.get(gate['reason'], gate['reason'])}."
+            if gate else ""
+        )
         reference_ev = decision.get("reference_ev")
         diagnosis = (
             "На цене входа независимая оценка давала отрицательное ожидание."
@@ -231,7 +275,7 @@ def render(report):
 <p>{format_value(explanation)} {lead}Вероятность модели {pct(decision.get("adjusted_probability") or decision.get("model_probability"), 100)}.
 Рыночная оценка {pct(decision.get("reference_probability", decision.get("market_probability")), 100)}.
 Безубыточный порог {pct(decision.get("break_even"), 100)}.
-EV по независимой линии {pct(reference_ev, 100)}. {diagnosis}</p>{archived}</details>""")
+EV по независимой линии {pct(reference_ev, 100)}. {diagnosis} {format_value(gate_note)}</p>{archived}</details>""")
 
     options = "".join(f'<option value="{key}">{label}</option>' for key, label in GROUPS.items())
     template = """<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -262,7 +306,7 @@ for(const input of [group,outcome,query])input.addEventListener('input',filter);
 filter();
 </script></html>"""
     for key, value in (("date", format_value(report["created_at"])), ("overview", overview), ("diagnostics", diagnostics),
-                       ("markets", markets), ("options", options), ("cards", "".join(cards))):
+                       ("markets", "".join(markets)), ("options", options), ("cards", "".join(cards))):
         template = template.replace("{" + key + "}", value)
     return template
 

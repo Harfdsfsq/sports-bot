@@ -15,6 +15,7 @@ from app.services.totals_strategy_lab import PROTOCOL as SOURCE_PROTOCOL
 from app.utils import normalize_bookmaker_name
 
 PROTOCOL = "market-supported-totals-v1"
+PRICE_GATE_PROTOCOL = "independent-market-ev-v1"
 MIN_REFERENCE_PROBABILITY = 0.5
 
 
@@ -86,6 +87,49 @@ def assess(row):
         "reference_probability": reference,
         "reference_books": sorted(books),
         "reason": "selected" if reference >= MIN_REFERENCE_PROBABILITY else "market_against_pick",
+    }
+
+
+def price_gate(row, pick, now):
+    """Freeze a paper decision on the actual entry price and verified reference pairs."""
+    original = row["picks"]["opponent"]
+    point, side = pick["point"], pick["side"]
+    probability = pick.get("reference_probability")
+    decision = {"protocol": PRICE_GATE_PROTOCOL, "reason": "missing_independent_quote"}
+    if probability is None:
+        return decision
+    push = original.get("push")
+    if push is None and not float(point).is_integer():
+        push = 0.0
+    if not isinstance(push, (int, float)) or not 0 <= push < 1:
+        return {**decision, "reason": "missing_push_probability"}
+    entry_at = parse_time(original.get("quote_observed_at"))
+    if entry_at is None or not timedelta(0) <= now - entry_at <= timedelta(minutes=15):
+        return {**decision, "reason": "entry_quote_expired"}
+    line = next(line for line in row["lines"] if line["point"] == point)
+    references = {}
+    for book in line["books"]:
+        name = normalize_bookmaker_name(book["book"])
+        if name not in pick["reference_books"]:
+            continue
+        quotes = book["quotes"]
+        prices = {result: fresh_price(quote, now) for result, quote in quotes.items() if result in {"over", "under"}}
+        if prices.get("over") is None or prices.get("under") is None:
+            continue
+        stamps = [parse_time(quotes[result]["observed_at"]) for result in ("over", "under")]
+        if max(stamps) > now or max(stamps) - min(stamps) > timedelta(seconds=60):
+            continue
+        references[name] = (1 / prices[side]) / (1 / prices["over"] + 1 / prices["under"])
+    if not references:
+        return decision
+    probability = mean(references.values())
+    conditional_ev = probability * pick["odds"] - 1
+    return {
+        "protocol": PRICE_GATE_PROTOCOL,
+        "reason": "selected" if conditional_ev > 1e-12 else "nonpositive_reference_ev",
+        "reference_probability": probability, "reference_books": sorted(references),
+        "break_even": 1 / pick["odds"], "reference_ev": conditional_ev * (1 - push),
+        "quote_at": original["quote_observed_at"],
     }
 
 
@@ -169,6 +213,10 @@ def run(history, now, *, closing_quotes=None):
         }
         history.data["totals_loss_review"] = state
     declared = parse_time(state["declared_at"])
+    gate_state = state.get("price_gate") or {}
+    if gate_state.get("protocol") != PRICE_GATE_PROTOCOL:
+        gate_state = state["price_gate"] = {"protocol": PRICE_GATE_PROTOCOL, "declared_at": now.isoformat()}
+    gate_declared = parse_time(gate_state["declared_at"])
     decisions = state["decisions"]
     rows = [
         row for row in history.data.get("priced_totals_trials", [])
@@ -199,15 +247,27 @@ def run(history, now, *, closing_quotes=None):
             "home": row["home"], "away": row["away"], "frozen_at": now.isoformat(),
             "pick": pick,
         }
+        if created >= gate_declared:
+            decisions[row["id"]]["price_gate"] = price_gate(row, pick, now)
         new += 1
 
     settled = []
+    gate_settled = {"previous_filter": [], "price_filter": []}
+    gate_counts = Counter()
+    gate_closing = []
+    changed = {"rejected_by_price": [], "added_by_price": []}
     measurements = {"baseline": [], "filtered": []}
     pending_reasons = Counter()
     closing_quotes = read_json(CLOSING_QUOTES_PATH, {}) if closing_quotes is None else closing_quotes
     for key, decision in decisions.items():
         source = sources.get(key, [])
         selected = decision["pick"]["reason"] == "selected"
+        gate = decision.get("price_gate") or {}
+        gate_reason = gate.get("reason") if gate.get("protocol") == PRICE_GATE_PROTOCOL else None
+        gate_selected = gate_reason == "selected"
+        if gate_reason:
+            gate_counts[gate_reason] += 1
+            gate_counts["previous_selected"] += selected
         if len(source) != 1 or any(source[0].get(field) != decision[field]
                                    for field in ("created_at", "kickoff", "home", "away")):
             if selected:
@@ -221,6 +281,16 @@ def run(history, now, *, closing_quotes=None):
                 measurements["baseline"].append(change)
                 if selected:
                     measurements["filtered"].append(change)
+            if gate_reason:
+                pair = (decision["pick"], row["total"])
+                if selected:
+                    gate_settled["previous_filter"].append(pair)
+                if gate_selected:
+                    gate_settled["price_filter"].append(pair)
+                    if change is not None:
+                        gate_closing.append(change)
+                if selected != gate_selected:
+                    changed["added_by_price" if gate_selected else "rejected_by_price"].append(pair)
         elif selected:
             kickoff = parse_time(decision["kickoff"])
             reason = "awaiting_match_or_result"
@@ -242,9 +312,22 @@ def run(history, now, *, closing_quotes=None):
             "coverage_pct": 100 * len(values) / count if count else None,
             "mean_clv_pct": mean(values) if values else None,
         }
+    forward = {group: outcomes(values) for group, values in gate_settled.items()}
+    forward["previous_filter"]["pending"] = gate_counts.pop("previous_selected", 0) - forward["previous_filter"]["settled"]
+    forward["price_filter"]["pending"] = gate_counts["selected"] - forward["price_filter"]["settled"]
+    forward["price_filter"]["closing_price"] = {
+        "measured": len(gate_closing), "mean_clv_pct": mean(gate_closing) if gate_closing else None,
+    }
+    rejected = outcomes(changed["rejected_by_price"])
     return {
         "protocol": PROTOCOL, "source_cohort": cohort, "declared_at": state["declared_at"],
         "mode": "paper_only", "status": "collecting", "new": new, "observed": len(decisions),
         "min_reference_probability": MIN_REFERENCE_PROBABILITY, "decisions": dict(reasons),
         "filtered_pending_reasons": dict(pending_reasons), **result,
+        "forward_price_gate": {
+            **gate_state, "mode": "paper_only", "observed": sum(gate_counts.values()),
+            "decisions": dict(gate_counts), **forward,
+            "losses_avoided": rejected["losses"], "wins_skipped": rejected["wins"],
+            "added_by_price": outcomes(changed["added_by_price"]),
+        },
     }
