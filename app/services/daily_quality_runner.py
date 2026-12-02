@@ -945,6 +945,17 @@ class DailyQualityRunner(PredictionRunner):
                 }
             write_json(REPORT_PATH, summary["prospective_validation"])
             if history is not None:
+                from app.services.bet_audit import export as export_bet_audit
+                from app.services.totals_strategy_clv import PATH as audit_closing_path
+
+                try:
+                    summary["bet_audit"] = export_bet_audit(
+                        history.data, read_json(self.state.state_path, {}),
+                        read_json(audit_closing_path, {}), datetime.now(UTC),
+                    )
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    summary["bet_audit"] = {"status": "error", "error_type": type(exc).__name__}
+            if history is not None:
                 # Backfill may take minutes. Persist new forecasts first, then
                 # make newly recovered results available to the next run.
                 try:

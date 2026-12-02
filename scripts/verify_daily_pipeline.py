@@ -11,6 +11,7 @@ from pathlib import Path
 
 TESTS = (
     "daily_quality_pipeline",
+    "bet_audit",
     "api_budget",
     "daily_context_reliability",
     "daily_market_monitor",

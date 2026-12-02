@@ -16,6 +16,7 @@ def sanitize(text, secrets):
 def main():
     secrets = [value for key, value in os.environ.items() if any(token in key for token in ('TOKEN', 'API_KEY', 'ODDS_API_IO_KEY', 'WEATHERAPI_KEY')) and len(value) >= 8]
     paths = list(Path('.data').rglob('*.json')) + list(Path('.data').rglob('*.log')) + list(Path('.logs').glob('*.json'))
+    paths.extend(Path('.data/exports').glob('latest-bet-audit.html'))
     for path in paths:
         text = path.read_text(errors='replace')
         cleaned = sanitize(text, secrets)
