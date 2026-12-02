@@ -74,6 +74,7 @@ def pipeline_fingerprint():
     paths = [*sorted((ROOT / "app/providers").glob("*.py")),
              ROOT / "app/services/context_admission.py", ROOT / "app/services/fixture_identity.py",
              ROOT / "app/services/daily_quality_runner.py", ROOT / "app/services/daily_match_registry.py",
+             ROOT / "app/services/daily_price_watch.py",
              ROOT / "app/services/sstats_targeted_history.py", ROOT / "app/services/team_result_archive.py",
              ROOT / "app/services/sstats_team_lookup.py", ROOT / "app/services/espn_identity.py",
              ROOT / "app/services/bzzoiro_free_enrichment.py", ROOT / "app/services/sstats_standings.py",

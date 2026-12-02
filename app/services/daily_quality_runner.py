@@ -839,27 +839,46 @@ class DailyQualityRunner(PredictionRunner):
             except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
                 summary["goal_research"] = {"status": "error", "error_type": type(exc).__name__}
             try:
+                from app.services.daily_price_watch import repair_paper_totals
                 from app.services.totals_strategy_lab import PAPER_BOOKS, run_lab
 
                 self.registry.now = datetime.now(UTC)
-                capture_started_at = self.registry.now
+                inventory_by_key = {match.match_key: match for match in self.inventory_matches}
+
+                def contexts_still_fresh(key):
+                    match = inventory_by_key.get(key)
+                    sources = getattr(self, "admitted_sources", {}).get(key)
+                    return match is not None and sources and all(
+                        self.registry.cached(provider, "context", match) is not None for provider in sources
+                    )
+
                 fresh_contexts = {
                     key: context
                     for key, context in getattr(self, "research_contexts", {}).items()
-                    if getattr(self, "admitted_sources", {}).get(key)
-                    and all(
-                        self.registry.cached(provider, "context", match) is not None
-                        for match in self.inventory_matches
-                        if match.match_key == key
-                        for provider in self.admitted_sources[key]
-                    )
+                    if contexts_still_fresh(key)
                 }
                 if history is None:
                     raise ValueError("goal_history_unavailable")
+                captured = {row["id"] for row in history.data.get("priced_totals_trials", [])}
+                predictions = getattr(history, "current_predictions", {})
+                repair_targets = [
+                    match for match in self.registry.runtime_matches()
+                    if match.match_key in predictions and match_identity(match) not in captured
+                    and (context := fresh_contexts.get(match.match_key))
+                    and (context.details.get("daily_context_reliability", {}).get("best_team_sample") or 0) >= 6
+                ]
+                try:
+                    summary["paper_totals_quote_repair"] = await repair_paper_totals(
+                        self.registry, self.sstats_pari, repair_targets
+                    )
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    summary["paper_totals_quote_repair"] = {"status": "error", "error_type": type(exc).__name__}
+                self.registry.now = datetime.now(UTC)
+                capture_started_at = self.registry.now
                 summary["totals_strategy_lab"] = run_lab(
                     history,
                     self.inventory_matches,
-                    fresh_contexts,
+                    {key: context for key, context in fresh_contexts.items() if contexts_still_fresh(key)},
                     self.registry,
                     self.registry.now,
                     allowed_books=PAPER_BOOKS,
@@ -900,6 +919,14 @@ class DailyQualityRunner(PredictionRunner):
                 summary["market_totals_paper"] = run_market_paper(
                     history, datetime.now(UTC), capture_started_at=capture_started_at
                 )
+                repair = summary.get("paper_totals_quote_repair", {})
+                if repair.get("matches"):
+                    from app.services.daily_price_watch import audit_paper_totals_repair
+
+                    audit_paper_totals_repair(
+                        repair, history.data.get("priced_totals_trials", []),
+                        history.data.get("market_totals_paper", {}).get("decisions", {}),
+                    )
             except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
                 summary["market_totals_paper"] = {"mode": "paper_only", "status": "error", "error_type": type(exc).__name__}
             write_json(MARKET_PAPER_REPORT, summary["market_totals_paper"])

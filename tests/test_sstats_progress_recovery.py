@@ -131,3 +131,34 @@ def test_page_checkpoint_survives_timeout_on_following_page(monkeypatch, tmp_pat
     assert calls == [0, 3] and p._daily_partial_rows == rows
     assert p._daily_partial_observed_at
     assert not list(Path(".data/provider_cache").glob("sstats-history*.json"))
+
+
+def test_explicit_total_stops_short_history_pages_without_extra_request(monkeypatch, tmp_path):
+    p = SStatsContextProvider(setup(monkeypatch, tmp_path))
+    rows = history(datetime.now(UTC))
+    calls = []
+
+    class Response:
+        def json(self):
+            return {"data": rows[0:2] if calls[-1] == 0 else rows[2:], "count": 2, "TotalCount": "3"}
+
+    async def request(client, url, params, stats):
+        calls.append(params["offset"])
+        assert len(calls) <= 2
+        return Response()
+
+    monkeypatch.setattr(p, "_request_with_retries", request)
+    stats = {"payload_shapes": []}
+    assert asyncio.run(p._fetch_rows_window(None, "2026-11-01", "2026-11-10", stats)) == rows
+    assert calls == [0, 2] and stats["history_explicit_total_stops"] == 1
+
+
+def test_rolling_history_ranges_reuse_inner_calendar_windows():
+    def windows(start, end):
+        return SStatsContextProvider._date_windows(start, end, 7, aligned=True)
+
+    a = windows("2026-10-19", "2026-12-02")
+    b = windows("2026-10-20", "2026-12-03")
+    assert a[0][0] == "2026-10-19" and a[-1][1] == "2026-12-02"
+    assert b[0][0] == "2026-10-20" and b[-1][1] == "2026-12-03"
+    assert a[1:-1] == b[1:-1] and len(set(a) & set(b)) >= 5

@@ -172,6 +172,48 @@ def test_quote_only_gap_collection_feeds_next_run_and_leaves_misses_retryable(tm
     assert not fresh_totals25_books(restored, m)
 
 
+def test_paper_quote_repair_uses_verified_pari_detail_and_audits_fresh_receipt(tmp_path, monkeypatch):
+    from app.providers.sstats_pari_daily import SStatsPariDailyProvider
+    from app.services.daily_price_watch import audit_paper_totals_repair, repair_paper_totals
+    from app.services.totals_strategy_lab import paired_lines
+    from tests.test_native_data_expansion import client_patch, pari_row
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DAILY_PARI_ENABLED", "true")
+    monkeypatch.setenv("DAILY_PARI_REQUEST_LIMIT", "12")
+    now = datetime.now(UTC)
+    registry = DailyMatchRegistry(tmp_path / "registry.json", now)
+    match = replace(fixture(now), metadata={"provider_source_ids": {"sstats_pari": "42"}})
+    missing_id = replace(match, home_team="Liverpool", metadata={})
+    registry.sync([match, missing_id])
+    initial = [Offer("odds_api_io", book, "totals", side, 1.95, 2.5,
+                     metadata={"fetched_at_utc": now.isoformat()})
+               for book in ("Unibet", "Betano") for side in ("over", "under")]
+    registry.record("odds_api_io", "offers", [match, missing_id],
+                    {m.match_key: initial for m in (match, missing_id)}, {}, observed_at=now)
+    calls = []
+
+    def response(url, params):
+        calls.append(url)
+        return 200, {"data": pari_row(now)}
+
+    client_patch(monkeypatch, "app.providers.sstats_pari_daily", response)
+    provider = SStatsPariDailyProvider(SimpleNamespace(sstats_api_key="test-only"))
+    provider.used = 8  # Collection has already used its allowance.
+    report = asyncio.run(repair_paper_totals(registry, provider, [missing_id, match]))
+    assert calls == ["https://api.sstats.net/Pari/match/42"]
+    assert report["eligible"] == report["requests"] == 1
+    result, = report["matches"]
+    assert result["books_before"] == ["betano", "unibet"]
+    assert result["books_after"] == ["betano", "pari", "unibet"]
+    quotes = registry.cached("sstats_pari", "offers", match)
+    assert result["new_pari_receipts"] == [quotes[0].metadata["fetched_at_utc"]]
+    row_id = match_identity(match)
+    audit_paper_totals_repair(report, [{"id": row_id, "lines": paired_lines(initial + quotes, registry.now)}],
+                            {row_id: {"reason": "stressed_edge_below_floor"}})
+    assert result["used_in_trial"] and result["decision"] == "stressed_edge_below_floor"
+
+
 @pytest.mark.parametrize("problem", ["none", "daily_limit", "drawdown"])
 def test_validated_pilot_remains_small_and_stops_on_limits(tmp_path, monkeypatch, problem):
     from app.services.daily_quality_runner import DailyQualityRunner

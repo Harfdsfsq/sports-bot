@@ -164,7 +164,10 @@ class SStatsPariDailyProvider:
     async def watch_offers(self, matches):
         return await self.fetch_offers(matches, closing_watch=True)
 
-    async def fetch_offers(self, matches, *, confirmation=False, closing_watch=False):
+    async def refresh_known_offers(self, matches):
+        return await self.fetch_offers(matches[:2], known_only=True)
+
+    async def fetch_offers(self, matches, *, confirmation=False, closing_watch=False, known_only=False):
         stats = {
             "enabled": os.getenv("DAILY_PARI_ENABLED", "false").lower() == "true",
             "api_key_present": bool(self.api_key),
@@ -182,7 +185,7 @@ class SStatsPariDailyProvider:
         lead = timedelta(microseconds=1) if closing_watch else timedelta(minutes=30)
         horizon = (
             4
-            if confirmation
+            if confirmation or known_only
             else 0.75
             if closing_watch
             else min(48, max(4, float(os.getenv("DAILY_DATA_COLLECTION_WINDOW_HOURS", "24"))))
@@ -192,7 +195,7 @@ class SStatsPariDailyProvider:
         stats["collection_horizon_hours"] = horizon
         stats["attempted_match_keys"] = [m.match_key for m in targets]
         blocked = False
-        ceiling = self.limit if confirmation or self.limit <= 4 else self.limit - 4
+        ceiling = self.limit if confirmation or known_only or self.limit <= 4 else self.limit - 4
         stats.update(
             collection_request_limit=ceiling,
             physical_request_limit=self.limit,
@@ -246,7 +249,8 @@ class SStatsPariDailyProvider:
             failed_list_days = set()
             stats["bulk_quotes_matches"] = 0
             stats["detail_requests_avoided"] = 0
-            for day in sorted({m.commence_time.date().isoformat() for m in targets}):
+            list_days = [] if known_only else sorted({m.commence_time.date().isoformat() for m in targets})
+            for day in list_days:
                 offset, seen = 0, set()
                 for _ in range(4):
                     payload, observed = await get(
@@ -290,7 +294,7 @@ class SStatsPariDailyProvider:
             rows = list(unique_rows.values())
             definitions = {}
             dictionary_path = Path(".data/provider_cache/pari-market-types-v1.json")
-            if any(
+            if known_only or any(
                 isinstance(q, dict) and not (q.get("name") or q.get("label"))
                 for row in rows
                 for q in (row.get("currentOdds") if isinstance(row.get("currentOdds"), list) else [])
@@ -300,7 +304,7 @@ class SStatsPariDailyProvider:
                 if at and timedelta(0) <= datetime.now(UTC) - at < timedelta(days=1):
                     definitions = market_definitions(saved.get("payload"))
                     stats["market_dictionary_cache_hit"] = bool(definitions)
-                if not definitions:
+                if not definitions and not known_only:
                     payload, at = await get("/Pari/odds/market-types")
                     definitions = market_definitions(payload)
                     if definitions and at:
@@ -401,6 +405,18 @@ class SStatsPariDailyProvider:
                     skip("detail_identity_or_status")
                     continue
                 parsed = self._parse_receipt(detail, match, sid, observed, definitions)
+                quotes = detail.get("currentOdds")
+                if (known_only and not definitions and not stats.get("market_dictionary_requested")
+                    and isinstance(quotes, list) and any(
+                    isinstance(q, dict) and not (q.get("name") or q.get("label"))
+                    for q in quotes
+                )):
+                    stats["market_dictionary_requested"] = True
+                    dictionary, at = await get("/Pari/odds/market-types")
+                    definitions = market_definitions(dictionary)
+                    if definitions and at:
+                        write_json(dictionary_path, {"payload": dictionary, "observed_at": at.isoformat()})
+                        parsed = self._parse_receipt(detail, match, sid, observed, definitions)
                 if parsed:
                     stats["fixtures_matched"] += 1
                     result[match.match_key] = parsed

@@ -597,7 +597,9 @@ class SStatsContextProvider:
                 return path, saved_window["rows"], observed
             return path, None, None
 
-        windows = self._date_windows(from_date, to_date, chunk_days)
+        range_days = (parse_datetime(to_date).date() - parse_datetime(from_date).date()).days + 1
+        # Leave narrow, targeted history requests in their original chunks.
+        windows = self._date_windows(from_date, to_date, chunk_days, aligned=daily_cache and range_days >= 3 * chunk_days)
         if newest_first or (daily_cache and os.getenv("DAILY_SSTATS_RECENT_WINDOWS_FIRST", "true").lower() == "true"):
             windows.reverse()
         for index, (window_from, window_to) in enumerate(windows):
@@ -675,6 +677,7 @@ class SStatsContextProvider:
         limit = 1000
         offset = 0
         total_count: int | None = None
+        explicit_total: int | None = None
         rows: list[dict[str, Any]] = []
         seen_pages = set()
 
@@ -707,6 +710,12 @@ class SStatsContextProvider:
                 if shape not in stats["payload_shapes"]:
                     stats["payload_shapes"].append(shape)
                 data = payload.get("data") or payload.get("results") or []
+                raw_explicit_total = payload.get("TotalCount", payload.get("totalCount"))
+                if raw_explicit_total is not None:
+                    try:
+                        explicit_total = int(raw_explicit_total)
+                    except (TypeError, ValueError):
+                        explicit_total = None
                 try:
                     raw_total = payload.get("count")
                     if raw_total not in (None, ""):
@@ -748,6 +757,9 @@ class SStatsContextProvider:
             # SStats frequently reports `count == batch_size` for the current page,
             # not for the whole date window. Trust explicit totals only when they
             # are clearly larger than one page.
+            if explicit_total is not None and offset >= explicit_total >= len(batch):
+                stats["history_explicit_total_stops"] = stats.get("history_explicit_total_stops", 0) + 1
+                break
             if total_count is not None and total_count > limit and offset >= total_count:
                 break
 
@@ -850,13 +862,15 @@ class SStatsContextProvider:
         return exc.__class__.__name__
 
     @staticmethod
-    def _date_windows(from_date: str, to_date: str, chunk_days: int) -> list[tuple[str, str]]:
+    def _date_windows(from_date: str, to_date: str, chunk_days: int, *, aligned: bool = False) -> list[tuple[str, str]]:
         start = parse_datetime(from_date).date()
         end = parse_datetime(to_date).date()
         windows: list[tuple[str, str]] = []
 
         while start <= end:
-            window_end = min(end, start + timedelta(days=chunk_days - 1))
+            # Keep completed calendar chunks reusable as the daily lookback moves.
+            days = chunk_days - ((start.toordinal() - 1) % chunk_days if aligned else 0)
+            window_end = min(end, start + timedelta(days=days - 1))
             windows.append((start.isoformat(), window_end.isoformat()))
             start = window_end + timedelta(days=1)
 

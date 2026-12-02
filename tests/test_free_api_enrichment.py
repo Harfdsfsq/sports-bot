@@ -119,6 +119,38 @@ def test_nonfinite_or_market_only_payload_does_not_create_context():
     data['markets'].pop('expected_goals');assert flatten_prediction(data) is None
 
 
+def test_v2_wide_timeout_recovers_near_predictions_within_same_budget(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    import httpx
+
+    from tests.test_native_data_expansion import client_patch
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BZZOIRO_V2_NATIVE_REQUEST_LIMIT", "2")
+    now = datetime.now(UTC)
+    near = fixture(now)
+    far = replace(near, home_team="Other Home", commence_time=now + timedelta(hours=10))
+    calls = []
+
+    def response(url, params):
+        assert url.endswith("/predictions/")
+        calls.append(params)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("broad window")
+        return 200, {"results": [prediction(now)], "next": None}
+
+    client_patch(monkeypatch, "app.services.bzzoiro_free_enrichment", response)
+    provider = BzzoiroContextProvider(SimpleNamespace())
+    provider.api_key = "test-only"
+    contexts, stats = {}, {"requests": 0}
+    asyncio.run(enrich(provider, [near, far], contexts, stats))
+    assert [params["limit"] for params in calls] == [200, 50]
+    assert datetime.fromisoformat(calls[1]["date_to"]) < near.commence_time + timedelta(hours=4)
+    assert set(contexts) == {near.match_key}
+    assert stats["v2_native"]["prediction_timeout_fallback"] and stats["requests"] == 2
+
+
 @pytest.mark.parametrize('lineup_status', ['confirmed','predicted'])
 def test_availability_only_collects_confirmed_lineups(tmp_path,monkeypatch,lineup_status):
     monkeypatch.chdir(tmp_path);monkeypatch.setenv('BZZOIRO_V2_NATIVE_EXTRA_FACTS_ENABLED','true')

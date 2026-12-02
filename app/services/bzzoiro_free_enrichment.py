@@ -161,11 +161,18 @@ async def enrich(provider, matches, contexts, stats):
         start = now.isoformat(timespec="seconds")
         end = (max(m.commence_time for m in targets) + timedelta(seconds=1)).isoformat(timespec="seconds")
         offset, seen = 0, set()
+        page_size = 200
         for _ in range(4):
-            payload, observed = await get(
-                "/predictions/",
-                {"date_from": start, "date_to": end, "status": "upcoming", "limit": 200, "offset": offset},
-            )
+            params = {"date_from": start, "date_to": end, "status": "upcoming", "limit": page_size, "offset": offset}
+            payload, observed = await get("/predictions/", params)
+            if (not offset and payload is None and report.get("last_error_type") in {"TimeoutError", "ReadTimeout"}
+                    and any(m.commence_time <= now + timedelta(hours=4) for m in targets)):
+                # If the broad query times out, recover the matches that can
+                # reach this run's decision window with one smaller request.
+                end = min(end, (now + timedelta(hours=4)).isoformat(timespec="seconds"))
+                page_size = 50
+                report["prediction_timeout_fallback"] = True
+                payload, observed = await get("/predictions/", {**params, "date_to": end, "limit": page_size})
             report["response_shape"] = sorted(payload)[:20] if isinstance(payload, dict) else type(payload).__name__
             batch = (
                 payload.get("results", [])
