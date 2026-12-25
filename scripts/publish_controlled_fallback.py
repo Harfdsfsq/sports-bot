@@ -1698,6 +1698,43 @@ def candidate_rank(
     )
 
 
+def _inventory_fixture_key(row: dict[str, Any]) -> tuple[str, datetime] | None:
+    key = _truth_match_key(row)
+    raw_kickoff = row.get("kickoff_utc") or row.get("commence_time") or row.get("start_time") or row.get("kickoff")
+    try:
+        kickoff = datetime.fromisoformat(str(raw_kickoff))
+    except ValueError:
+        return None
+    if not key or kickoff.tzinfo is None:
+        return None
+    return key, kickoff.astimezone(UTC)
+
+
+def _day_inventory_membership(now: datetime) -> set[tuple[str, datetime]]:
+    """Use the dated roster only, never stale aliases or coverage-only rows."""
+    try:
+        tz = ZoneInfo(os.getenv("APP_TIMEZONE") or os.getenv("TZ") or "Europe/Moscow")
+        target = os.getenv("DAY_INVENTORY_TARGET_DATE") or os.getenv("DAY_INVENTORY_CACHE_DATE")
+        day = datetime.fromisoformat(target).date() if target else now.astimezone(tz).date()
+    except (ValueError, KeyError):
+        return set()
+    date_local = day.isoformat()
+    payload = load_json(Path(".data/day_inventory") / f"{date_local}.json", {})
+    if not isinstance(payload, dict) or payload.get("date_local") != date_local:
+        return set()
+    rows = payload.get("matches")
+    if not isinstance(rows, list):
+        return set()
+    identities: set[tuple[str, datetime]] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        identity = _inventory_fixture_key(row)
+        if identity and identity[1].astimezone(tz).date() == day:
+            identities.add(identity)
+    return identities
+
+
 def load_candidate_pool() -> tuple[list[dict[str, Any]], dict[str, int]]:
     pool: list[dict[str, Any]] = []
     counts: Counter[str] = Counter()
@@ -1706,6 +1743,10 @@ def load_candidate_pool() -> tuple[list[dict[str, Any]], dict[str, int]]:
     now = datetime.now(UTC)
     earliest = now + timedelta(minutes=effective_min_kickoff_lead_minutes())
     latest = now + timedelta(hours=max(1, env_int("PUBLISH_WINDOW_HOURS", 24)))
+    require_membership = env_bool("CONTROLLED_FALLBACK_REQUIRE_DAY_INVENTORY_MEMBERSHIP", False)
+    membership = _day_inventory_membership(now) if require_membership else set()
+    if require_membership:
+        counts["day_inventory_membership_keys"] = len(membership)
     run_summary = load_json(".data/exports/latest-run-summary.json", {})
     debug = load_json(".logs/debug-last-run.json", {})
     rescue_payload = load_json(".data/exports/latest-rescue-candidates.json", [])
@@ -1746,6 +1787,9 @@ def load_candidate_pool() -> tuple[list[dict[str, Any]], dict[str, int]]:
                 continue
             if not row_in_current_window(row):
                 counts[f"{source}_stale_or_outside_window"] += 1
+                continue
+            if require_membership and _inventory_fixture_key(row) not in membership:
+                counts[f"{source}_not_in_day_inventory"] += 1
                 continue
             key = dedupe_key(row)
             if key in seen:
