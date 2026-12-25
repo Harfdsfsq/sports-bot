@@ -39,7 +39,7 @@ def _request_issues(providers):
     return issues
 
 
-def assess(summary, coverage):
+def assess(summary, coverage, *, coverage_scope: str = "unspecified"):
     providers = summary.get("source_stats") or {}
     failures = {
         name: stats["runtime_error"]
@@ -76,6 +76,8 @@ def assess(summary, coverage):
         "betting_status": "review_validated_report" if not blockers else "paper_only",
         "near": near,
         "near_ready": ready,
+        "coverage_scope": coverage_scope,
+        "coverage_as_of_utc": coverage.get("as_of_utc"),
         "provider_failures": failures,
         "provider_request_issues": request_issues,
         "native_paper": {k: trial.get(k) for k in ("tracked", "settled", "paper_roi_pct", "brier", "market_brier")},

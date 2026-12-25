@@ -241,7 +241,10 @@ def test_inventory_bzzoiro_reads_second_page_and_moscow_midnight(budget_env, mon
     monkeypatch.setenv('DAY_INVENTORY_BZZOIRO_MAX_REQUESTS', '8')
     calls = []
     async def get(self, url, **kwargs):
-        if '/api/predictions/' in url:
+        if '/api/v2/predictions/' in url:
+            assert kwargs['params']['date_from'] == '2026-10-06T21:00:00+00:00'
+            assert kwargs['params']['date_to'] == '2026-10-07T21:00:00+00:00'
+            assert kwargs['params']['status'] == 'upcoming'
             return httpx.Response(200, request=httpx.Request('GET', url), json={'results': [], 'next': None})
         params = kwargs['params']
         calls.append(params)

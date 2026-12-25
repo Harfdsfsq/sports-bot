@@ -104,6 +104,31 @@ class BzzoiroContextProvider:
         soccer_matches = self._prioritize_matches(soccer_matches)[:target_limit]
         stats["target_matches"] = len(soccer_matches)
 
+        if os.getenv("PUBLICATION_PROFILE", "").lower() == "daily_quality":
+            # The v1 endpoints return HTTP 410. Use the existing admitted,
+            # budgeted v2 path directly instead of spending requests on v1.
+            stats["api_version"] = "v2"
+            stats["legacy_v1_skipped"] = True
+            native_contexts: dict[str, MatchContext] = {}
+            if os.getenv("BZZOIRO_V2_NATIVE_ENRICHMENT_ENABLED", "false").lower() == "true":
+                from app.services.bzzoiro_free_enrichment import enrich
+
+                try:
+                    await enrich(self, soccer_matches, native_contexts, stats)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    stats["v2_native_error_type"] = type(exc).__name__
+                    stats["response_errors"] += 1
+                report = stats.get("v2_native", {})
+                stats["predictions_fetched"] = report.get("prediction_records", 0)
+                stats["event_matches"] = report.get("fixtures_matched", 0)
+                stats["matched_exact"] = stats["exact_matches"] = len(native_contexts)
+                stats["response_errors"] += report.get("errors", 0)
+                stats["budget_exhausted"] = self._requests_used >= self.max_http_requests
+            else:
+                stats["stop_reason"] = "v2_native_disabled"
+            stats["contexts_built"] = len(native_contexts)
+            return native_contexts, stats, preview
+
         headers = {"Authorization": f"Token {self.api_key}"}
         min_dt = min(match.commence_time for match in soccer_matches).astimezone(UTC)
         max_dt = max(match.commence_time for match in soccer_matches).astimezone(UTC)

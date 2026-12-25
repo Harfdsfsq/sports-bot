@@ -294,3 +294,14 @@ def test_native_request_errors_are_reported_without_double_counting():
     assert report["provider_failures"] == {"sstats": "provider_deadline"}
     assert report["data_status"] == "degraded"
     assert "provider_deadline_or_runtime_error" in report["blockers"]
+
+
+def test_readiness_retains_exact_coverage_cutoff_and_scope():
+    decision = {"as_of_utc": "2026-12-25T15:03:30+00:00", "near": 15, "near_ready": 4}
+    current = {"as_of_utc": "2026-12-25T15:18:00+00:00", "near": 12, "near_ready": 3}
+    first = assess({}, decision, coverage_scope="decision_window")
+    later = assess({}, current, coverage_scope="current_window")
+    assert (first["near_ready"], first["near"], first["coverage_as_of_utc"], first["coverage_scope"]) == (
+        4, 15, decision["as_of_utc"], "decision_window")
+    assert (later["near_ready"], later["near"], later["coverage_as_of_utc"], later["coverage_scope"]) == (
+        3, 12, current["as_of_utc"], "current_window")

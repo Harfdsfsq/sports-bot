@@ -128,7 +128,7 @@ async def enrich(provider, matches, contexts, stats):
                 blocked
                 or remaining <= 0
                 or report["requests"] >= limit
-                or (provider.max_http_requests and provider._requests_used >= provider.max_http_requests)
+                or provider._requests_used >= provider.max_http_requests
             ):
                 skip("blocked" if blocked else "deadline" if remaining <= 0 else "request_budget")
                 return None, None

@@ -284,36 +284,40 @@ async def fetch_odds_api_io(settings: Settings, local_date: str) -> tuple[list[M
         return [], stats
 
 
+def bzzoiro_name(row: dict[str, Any], *paths: str) -> str:
+    """Accept only actual provider labels, never numeric IDs or object reprs."""
+    for path in paths:
+        value = nested(row, path)
+        if isinstance(value, str) and value.strip() and not value.strip().isdigit():
+            return clean_text(value)
+    return ""
+
+
 def bzzoiro_row_to_match(row: dict[str, Any], settings: Settings) -> Match | None:
-    event = row.get("event") if isinstance(row.get("event"), dict) else row
-    home_obj = (
-        event.get("home_team_obj") if isinstance(event, dict) and isinstance(event.get("home_team_obj"), dict) else {}
+    is_prediction = isinstance(row.get("event"), dict)
+    event = row["event"] if is_prediction else row
+    home = bzzoiro_name(
+        event, "home_team_name", "home_team.name", "home_team_obj.name",
+        "homeTeam.name", "home_name", "home_team", "home", "home_team_obj.short_name",
     )
-    away_obj = (
-        event.get("away_team_obj") if isinstance(event, dict) and isinstance(event.get("away_team_obj"), dict) else {}
+    away = bzzoiro_name(
+        event, "away_team_name", "away_team.name", "away_team_obj.name",
+        "awayTeam.name", "away_name", "away_team", "away", "away_team_obj.short_name",
     )
-    home = (
-        nested(event, "home_team", "home", "home_name", "homeTeam.name")
-        or home_obj.get("name")
-        or home_obj.get("short_name")
-    )
-    away = (
-        nested(event, "away_team", "away", "away_name", "awayTeam.name")
-        or away_obj.get("name")
-        or away_obj.get("short_name")
-    )
-    league_obj = event.get("league") if isinstance(event, dict) and isinstance(event.get("league"), dict) else {}
-    league = nested(event, "league_name", "competition", "league.name") or league_obj.get("name") or "Unknown"
+    league = bzzoiro_name(event, "league_name", "league.name", "competition.name", "competition", "league") or "Unknown"
     start = to_utc(nested(event, "event_date", "start_time", "commence_time", "date", "kickoff"))
-    if start is None:
+    sid = event_id(event, "id", "event_id")
+    # A prediction ID cannot identify the fixture. Do not synthesize one.
+    if start is None or not sid or not home or not away:
         return None
-    sid = event_id(event, "id", "event_id") or event_id(row, "id", "event_id")
+    if str(event.get("status") or "").casefold() in {"cancelled", "postponed", "unresolved", "abandoned"}:
+        return None
     metadata = {
-        "bzzoiro_raw_source": "predictions" if row.get("event") else "events_v2",
-        "provider_source_ids": {"bzzoiro": sid} if sid else {},
+        "bzzoiro_raw_source": "predictions_v2" if is_prediction else "events_v2",
+        "provider_source_ids": {"bzzoiro": sid},
         "sources_seen": "bzzoiro",
         "core_inventory": True,
-        "bzzoiro_has_prediction": bool(row.get("event")),
+        "bzzoiro_has_prediction": is_prediction,
         "bzzoiro_has_context_hint": True,
     }
     if any(key in row for key in ("prob_over_25", "expected_home_goals", "expected_away_goals", "prob_btts_yes")):
@@ -321,9 +325,9 @@ def bzzoiro_row_to_match(row: dict[str, Any], settings: Settings) -> Match | Non
     return make_match(
         source="bzzoiro",
         source_event_id=sid,
-        league_name=str(league or "Unknown"),
-        home_team=str(home or ""),
-        away_team=str(away or ""),
+        league_name=league,
+        home_team=home,
+        away_team=away,
         commence_time=start,
         metadata=metadata,
     )
@@ -378,17 +382,24 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                 stats["response_errors"] += 1
                 stats["events_v2_error"] = type(exc).__name__
                 break
-        # v1 predictions: adds context-rich rows and often current odds hints.
-        page = 1
+        # Legacy /api/predictions/ returned HTTP 410 in production.
+        # The v2 prediction endpoint uses a separate UTC date-time window.
+        target_start = datetime.combine(target, datetime.min.time(), tzinfo=app_tz(settings))
+        target_end = target_start + timedelta(days=1)
+        start_utc = target_start.astimezone(UTC).isoformat(timespec="seconds")
+        end_utc = target_end.astimezone(UTC).isoformat(timespec="seconds")
+        offset = 0
         max_pages = env_int("DAY_INVENTORY_BZZOIRO_MAX_PAGES", 4)
-        while stats["requests"] < max_requests and page <= max_pages:
+        for page in range(1, max_pages + 1):
+            if stats["requests"] >= max_requests:
+                break
             try:
                 stats["requests"] += 1
                 resp = await client.get(
-                    "https://sports.bzzoiro.com/api/predictions/",
-                    params={"date_from": date_from, "date_to": date_to, "upcoming": "true", "tz": "UTC", "page": page},
+                    "https://sports.bzzoiro.com/api/v2/predictions/",
+                    params={"date_from": start_utc, "date_to": end_utc, "status": "upcoming", "limit": 200, "offset": offset},
                 )
-                stats["endpoints"][f"predictions_page_{page}_status"] = resp.status_code
+                stats["endpoints"][f"predictions_v2_page_{page}_status"] = resp.status_code
                 if resp.status_code != 200:
                     stats["response_errors"] += 1
                     break
@@ -396,13 +407,17 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                 batch = iter_dicts(payload)
                 if not batch:
                     break
-                rows.extend(batch)
+                valid = [row for row in batch if isinstance(row.get("event"), dict)]
+                stats["endpoints"]["predictions_v2_invalid_event_rows"] = (
+                    stats["endpoints"].get("predictions_v2_invalid_event_rows", 0) + len(batch) - len(valid)
+                )
+                rows.extend(valid)
                 if not isinstance(payload, dict) or not payload.get("next"):
                     break
-                page += 1
+                offset += len(batch)
             except Exception as exc:
                 stats["response_errors"] += 1
-                stats["predictions_error"] = f"{type(exc).__name__}: {exc}"
+                stats["predictions_error"] = type(exc).__name__
                 break
     stats["events_fetched"] = len(rows)
     matches: list[Match] = []
@@ -584,6 +599,7 @@ async def fetch_sstats(settings: Settings, local_date: str) -> tuple[list[Match]
         timeout=httpx.Timeout(timeout, connect=min(6.0, timeout)), follow_redirects=True, headers=headers
     ) as client:
         offset = 0
+        retried_offsets: set[int] = set()
         while stats["requests"] < max_requests:
             # Query the UTC dates intersecting the Moscow day, then filter locally.
             day_start = datetime.fromisoformat(local_date).replace(tzinfo=app_tz(settings))
@@ -618,6 +634,15 @@ async def fetch_sstats(settings: Settings, local_date: str) -> tuple[list[Match]
                 # A server may cap the requested page size. A short page alone
                 # does not prove there are no more rows; advance by received rows.
                 offset += len(batch)
+            except httpx.TimeoutException as exc:
+                stats["response_errors"] += 1
+                stats["last_error"] = type(exc).__name__
+                if offset not in retried_offsets and stats["requests"] < max_requests:
+                    retried_offsets.add(offset)
+                    stats["timeout_retries"] = len(retried_offsets)
+                    continue
+                stats["pagination_stop"] = "timeout"
+                break
             except Exception as exc:
                 stats["response_errors"] += 1
                 stats["last_error"] = f"{type(exc).__name__}: {exc}"
