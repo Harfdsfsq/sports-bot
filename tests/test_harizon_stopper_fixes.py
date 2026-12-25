@@ -89,7 +89,15 @@ def test_line_movement_key_is_stable_for_russian_english_totals(monkeypatch, tmp
     assert out1["line_key"] == out2["line_key"]
 
 
-def test_day_inventory_guard_restores_larger_snapshot(monkeypatch, tmp_path):
+def _fixture_payload(day, count):
+    return {"date_local": day, "matches": [
+        {"canonical_match_id": f"fixture-{i}", "home_team": f"Home {i}", "away_team": f"Away {i}",
+         "kickoff_utc": f"{day}T14:00:00+00:00", "source_ids": {"sstats": str(i + 1)}}
+        for i in range(count)
+    ], "counts": {"matches_total": count}}
+
+
+def _inventory_guard(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     module_path = Path(os.environ.get("PATCH_BUILD_ROOT", ".")) / "scripts" / "guard_day_inventory_no_shrink.py"
     if not module_path.exists():
@@ -97,15 +105,47 @@ def test_day_inventory_guard_restores_larger_snapshot(monkeypatch, tmp_path):
     mod = _load_module(module_path, "guard_day_inventory_no_shrink_test")
     monkeypatch.setenv("DAY_INVENTORY_TARGET_DATE", "2026-06-10")
 
+    # Exercise the guard itself, not unrelated legacy expansion/dedupe scripts.
+    monkeypatch.setenv("DAY_INVENTORY_SEMANTIC_DEDUPE_ENABLED", "false")
+    monkeypatch.setenv("DAY_INVENTORY_NO_SHRINK_RUN_TARGET_EXPAND", "false")
+    monkeypatch.setenv("APP_TIMEZONE", "Europe/Moscow")
     day_dir = tmp_path / ".data" / "day_inventory"
     day_dir.mkdir(parents=True)
-    big = {"date_local": "2026-06-10", "matches": [{"id": i} for i in range(300)], "counts": {"matches_total": 300}}
-    small = {"date_local": "2026-06-10", "matches": [{"id": i} for i in range(160)], "counts": {"matches_total": 160}}
+    return mod, day_dir
+
+
+def test_day_inventory_guard_restores_larger_snapshot(monkeypatch, tmp_path):
+    mod, day_dir = _inventory_guard(monkeypatch, tmp_path)
+    big = _fixture_payload("2026-06-10", 300)
+    small = _fixture_payload("2026-06-10", 160)
     (day_dir / "current.json").write_text(json.dumps(big), encoding="utf-8")
     snap = mod.snapshot()
     assert snap["best_matches"] == 300
     (day_dir / "current.json").write_text(json.dumps(small), encoding="utf-8")
     repaired = mod.repair()
-    assert repaired["status"] == "repaired_shrunk_inventory"
+    assert repaired["status"] == "promoted_current_high_watermark"
     restored = json.loads((day_dir / "current.json").read_text(encoding="utf-8"))
     assert len(restored["matches"]) == 300
+
+
+def test_day_inventory_guard_rejects_wrong_day_and_duplicates(monkeypatch, tmp_path):
+    mod, day_dir = _inventory_guard(monkeypatch, tmp_path)
+    good = _fixture_payload("2026-06-10", 5)
+    wrong_day = _fixture_payload("2026-06-09", 300)
+    wrong_day["date_local"] = "2026-06-10"  # row dates, not just label, must match
+    duplicates = _fixture_payload("2026-06-10", 300)
+    duplicates["matches"][1]["source_ids"] = duplicates["matches"][0]["source_ids"]
+    (day_dir / "current.json").write_text(json.dumps(good), encoding="utf-8")
+    (day_dir / "latest.json").write_text(json.dumps(wrong_day), encoding="utf-8")
+    (day_dir / "today.json").write_text(json.dumps(duplicates), encoding="utf-8")
+    result = mod.repair()
+    assert result["current_best_matches"] == 5
+    assert json.loads((day_dir / "today.json").read_text())["matches"] == good["matches"]
+    assert json.loads((day_dir / "latest.json").read_text())["matches"] == good["matches"]
+
+
+def test_day_inventory_guard_never_promotes_identity_only_inventory(monkeypatch, tmp_path):
+    mod, day_dir = _inventory_guard(monkeypatch, tmp_path)
+    (day_dir / "current.json").write_text(json.dumps({"date_local": "2026-06-10", "matches": [{"id": i} for i in range(300)]}))
+    assert mod.snapshot()["status"] == "no_inventory_found"
+    assert not mod.SNAPSHOT_PATH.exists()
