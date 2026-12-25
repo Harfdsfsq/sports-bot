@@ -5,6 +5,11 @@ on:
     workflows: ["run-bot"]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Completed run-bot run ID to audit"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -16,15 +21,11 @@ concurrency:
 
 jobs:
   ideal-runtime-audit:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      PYTHONUNBUFFERED: "1"
-      PYTHONPATH: ${{ github.workspace }}
-      TZ: Europe/Moscow
-      APP_TIMEZONE: Europe/Moscow
     steps:
-      - name: Checkout repository
+      - name: Checkout audit implementation
         uses: actions/checkout@v6
         with:
           fetch-depth: 1
@@ -34,39 +35,73 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build ideal runtime audit
+      - name: Clear checked-in audit outputs
+        run: rm -f .data/exports/latest-harizon-ideal-runtime-audit.json .data/exports/latest-harizon-ideal-runtime-audit.txt
+
+      - name: Resolve exact source run
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" > "$RUNNER_TEMP/harizon-source-run.json"
+          echo "run_id=$SOURCE_RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Download source-run diagnostics
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: run-bot-rules-${{ steps.source.outputs.run_id }}
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/harizon-source-artifact
+
+      - name: Build exact-run audit
+        id: audit
+        continue-on-error: true
         shell: bash
         run: |
-          set -uo pipefail
-          mkdir -p .data/exports artifacts/run-bot
-          python -u scripts/build_harizon_ideal_runtime_audit.py || true
-          cp .data/exports/latest-harizon-ideal-runtime-audit.json artifacts/run-bot/latest-harizon-ideal-runtime-audit.json 2>/dev/null || true
-          cp .data/exports/latest-harizon-ideal-runtime-audit.txt artifacts/run-bot/latest-harizon-ideal-runtime-audit.txt 2>/dev/null || true
+          set -euo pipefail
+          python -u scripts/build_current_run_audit.py \
+            --source-dir "$RUNNER_TEMP/harizon-source-artifact" \
+            --metadata "$RUNNER_TEMP/harizon-source-run.json" \
+            --repository "$GITHUB_REPOSITORY"
 
-      - name: Commit audit artifacts
-        shell: bash
-        run: |
-          set -uo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f .data/exports/latest-harizon-ideal-runtime-audit.json .data/exports/latest-harizon-ideal-runtime-audit.txt artifacts/run-bot/latest-harizon-ideal-runtime-audit.json artifacts/run-bot/latest-harizon-ideal-runtime-audit.txt || true
-          if git diff --cached --quiet; then
-            echo "no ideal audit artifact changes to commit"
-            exit 0
-          fi
-          git commit -m "Update ideal runtime audit [skip ci]" || true
-          git pull --rebase --autostash origin main || true
-          git push || true
 
-      - name: Upload ideal audit artifact
+      - name: Upload audit result
+        if: always()
         uses: actions/upload-artifact@v5
         with:
           name: ideal-runtime-audit-${{ github.run_id }}
           path: |
             .data/exports/latest-harizon-ideal-runtime-audit.json
             .data/exports/latest-harizon-ideal-runtime-audit.txt
-            artifacts/run-bot/latest-harizon-ideal-runtime-audit.json
-            artifacts/run-bot/latest-harizon-ideal-runtime-audit.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
           include-hidden-files: true
           retention-days: 7
+
+      - name: Commit audit artifacts
+        if: always() && steps.audit.outcome != 'skipped' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/run-bot
+          cp .data/exports/latest-harizon-ideal-runtime-audit.{json,txt} artifacts/run-bot/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f .data/exports/latest-harizon-ideal-runtime-audit.json .data/exports/latest-harizon-ideal-runtime-audit.txt artifacts/run-bot/latest-harizon-ideal-runtime-audit.json artifacts/run-bot/latest-harizon-ideal-runtime-audit.txt
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "Update verified runtime audit [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      - name: Check audit outcome
+        if: always()
+        env:
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
+        run: test "$AUDIT_OUTCOME" = "success"

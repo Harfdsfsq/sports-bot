@@ -122,16 +122,11 @@ def _patch_report_conclusion(text: Any, payload: Any) -> str:
 
 
 def pytest_configure() -> None:
-    from scripts import build_day_inventory_coverage_truth as coverage_truth
     from scripts import publish_controlled_fallback_with_run_context as fallback
     from scripts import send_harizon_telegram_run_report_v8 as v8
     from scripts import send_harizon_telegram_run_report_v9 as v9
-    coverage_truth.generated_match_key_variants = _generated_match_key_variants
     fallback._independent_odds_sources = _independent_odds_sources
     v8._next_step = _next_step
-    v9.is_real_pool_filter = _is_real_pool_filter
-    v9.pool_filter_counts = _pool_filter_counts
-    v9.filtered_pool_filter_counts = _pool_filter_counts
     v9._patch_report_conclusion = _patch_report_conclusion
     v9._independent_odds_count = _independent_odds_count
     v9._reason_ru_patched = _reason_ru

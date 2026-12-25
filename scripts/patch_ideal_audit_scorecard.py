@@ -1,11 +1,11 @@
-from __future__ import annotations
-
 """Inject the HARIZON ideal-runtime audit scorecard into the clean detailed report.
 
 This is a post-render patch: it does not affect publication logic and does not
 relax any guard. It only makes the already-produced ideal audit visible in the
 Telegram detailed report.
 """
+
+from __future__ import annotations
 
 import json
 from pathlib import Path
@@ -70,6 +70,20 @@ def nested(payload: dict[str, Any], *keys: str) -> Any:
 
 
 def build_scorecard(audit: dict[str, Any]) -> str:
+    if audit.get("schema_version") == 2:
+        source = first_dict(audit.get("source_run"))
+        lines = ["🧭 Ideal runtime audit", f"• Source run: {source.get('id')} ({source.get('branch')})"]
+        if audit.get("status") != "ok":
+            lines.append("• Audit unavailable: " + ", ".join(audit.get("blockers") or ["missing evidence"]))
+            return "\n".join(lines)
+        c = first_dict(audit.get("coverage"))
+        lines.append(f"• Mode: {'dry-run' if audit.get('dry_run') else 'live'}")
+        lines.append(f"• Upcoming ready: {c.get('future_ready')}/{c.get('future_matches')}")
+        lines.append(f"• Near 4h ready: {c.get('near_ready')}/{c.get('near')}")
+        lines.append(f"• Near 4h two-book + two-context: {c.get('near_two_book_and_context')}")
+        if audit.get("blockers"):
+            lines.append("• Main blockers: " + ", ".join(audit["blockers"]))
+        return "\n".join(lines)
     score = as_int(audit.get("ideal_score") or audit.get("score"))
     inv = first_dict(audit.get("inventory"), audit.get("day_inventory"), audit.get("coverage"))
     totals = first_dict(inv.get("totals"), inv.get("counts"), inv)
@@ -130,7 +144,7 @@ def insert_scorecard(text: str, scorecard: str) -> str:
 def main() -> int:
     audit = load_json(AUDIT_JSON, {})
     if not isinstance(audit, dict) or not audit:
-        payload = {"status": "skipped", "reason": "audit_missing", "audit_path": str(AUDIT_JSON)}
+        payload: dict[str, Any] = {"status": "skipped", "reason": "audit_missing", "audit_path": str(AUDIT_JSON)}
         write_json(STATUS_JSON, payload)
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         return 0

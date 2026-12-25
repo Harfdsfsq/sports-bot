@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Build an auditable per-match coverage truth table for the day inventory.
 
 The Telegram summary is intentionally compact, but debugging the 300-match
@@ -9,18 +7,20 @@ independent live odds providers, price confirmations, context sources, and the
 remaining gaps before a match can be considered publish-ready.
 """
 
+from __future__ import annotations
+
 import csv
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
-from app.services.publication_thresholds import publish_min_context_sources, publish_min_odds_sources
 from zoneinfo import ZoneInfo
 
-UTC = timezone.utc
+from app.services.publication_thresholds import publish_min_context_sources, publish_min_odds_sources
+from app.utils import canonicalize_team_name, parse_datetime
+
 ROOT = Path(".").resolve()
 DAY_INV_DIR = ROOT / ".data" / "day_inventory"
 EXPORT_DIR = ROOT / ".data" / "exports"
@@ -88,7 +88,7 @@ def norm(value: Any) -> str:
 
 def list_from_any(value: Any) -> list[str]:
     if isinstance(value, dict):
-        return [str(k).strip() for k in value.keys() if str(k).strip()]
+        return [str(k).strip() for k in value if str(k).strip()]
     if isinstance(value, (list, tuple, set)):
         return [str(x).strip() for x in value if str(x).strip()]
     if isinstance(value, str) and value.strip():
@@ -241,6 +241,29 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
             for key in ("odds_sources", "context_sources", "missing"):
                 flat[key] = "|".join(str(x) for x in flat.get(key) or [])
             writer.writerow({key: flat.get(key, "") for key in fields})
+
+
+def generated_match_key_variants(row: dict[str, Any]) -> set[str]:
+    """Diagnostic lookup aliases, never sufficient to admit runtime evidence."""
+    home = canonicalize_team_name(str(row.get("home_team") or row.get("home") or ""))
+    away = canonicalize_team_name(str(row.get("away_team") or row.get("away") or ""))
+    kickoff = row.get("kickoff_utc") or row.get("commence_time") or row.get("event_date")
+    try:
+        day = parse_datetime(kickoff).date().isoformat()
+    except (ValueError, TypeError):
+        return set()
+    if not home or not away:
+        return set()
+    return {f"soccer|{home}|{away}|{day}", f"soccer|{away}|{home}|{day}"}
+
+
+def row_key_variants(row: dict[str, Any]) -> set[str]:
+    """Retain the exact stored key alongside diagnostic aliases."""
+    variants = generated_match_key_variants(row)
+    exact = row.get("match_key")
+    if isinstance(exact, str) and exact.strip():
+        variants.add(exact.strip())
+    return variants
 
 
 def main() -> int:

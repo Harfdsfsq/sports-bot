@@ -25,24 +25,37 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install ruff mypy
+      - name: Detect changed Python files
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          base="${PR_BASE_SHA:-origin/$DEFAULT_BRANCH}"
+          # A manual run on the default branch checks the last commit.
+          if [[ "$(git rev-parse "$base")" == "$(git rev-parse HEAD)" ]]; then
+            base=HEAD^
+          fi
+          git diff --name-only -z --diff-filter=ACMRT "$base...HEAD" -- \
+            ':(glob)app/**/*.py' ':(glob)scripts/**/*.py' > "$RUNNER_TEMP/changed-python-files"
       - name: Ruff lint changed Python files
         shell: bash
         run: |
-          mapfile -t files < <(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- app scripts | grep -E '\\.py$' || true)
+          mapfile -d '' -t files < "$RUNNER_TEMP/changed-python-files"
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No changed Python files to lint"
           else
-            printf 'Linting %s changed Python files\\n' "${#files[@]}"
+            printf 'Linting %s changed Python files\n' "${#files[@]}"
             ruff check "${files[@]}" --config pyproject.toml
           fi
       - name: Mypy type smoke changed Python files
         shell: bash
         run: |
-          mapfile -t files < <(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- app scripts | grep -E '\\.py$' || true)
+          mapfile -d '' -t files < "$RUNNER_TEMP/changed-python-files"
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No changed Python files to type-check"
           else
-            mypy "${files[@]}" --config-file pyproject.toml
+            mypy "${files[@]}" --explicit-package-bases --follow-imports=silent --config-file pyproject.toml
           fi
       - name: Import smoke
         run: |
