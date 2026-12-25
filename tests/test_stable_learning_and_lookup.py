@@ -223,3 +223,74 @@ def test_negative_catalogue_cache_advances_past_uncovered_prefix(tmp_path, monke
     stats = {"requests": 0}
     asyncio.run(discover(p, matches, {}, stats))
     assert len(calls) == 8 and stats["team_catalogue"]["negative_cache_hits"] == 6
+
+
+@pytest.mark.parametrize(
+    ("coverage", "status", "blocker"),
+    [
+        ({}, "unmeasured", "invalid_coverage_counters"),
+        ({"near": 0, "near_ready": 0}, "no_active_window", "no_active_window"),
+        ({"near": 10, "near_ready": 11}, "unmeasured", "invalid_coverage_counters"),
+        ({"near": 10, "near_ready": -1}, "unmeasured", "invalid_coverage_counters"),
+        ({"near": 10, "near_ready": None}, "unmeasured", "invalid_coverage_counters"),
+        ({"near": True, "near_ready": 1}, "unmeasured", "invalid_coverage_counters"),
+        ({"near": 10, "near_ready": 9}, "available", None),
+    ],
+)
+def test_readiness_does_not_confuse_missing_and_empty_window(coverage, status, blocker):
+    summary = {
+        "totals_trial": {"settled": 211, "paper_roi_pct": 1},
+        "prospective_validation": {"live_ready": True},
+    }
+    report = assess(summary, coverage)
+    assert report["data_status"] == status
+    if blocker:
+        assert blocker in report["blockers"]
+        assert report["betting_status"] == "paper_only"
+    else:
+        assert not report["blockers"]
+    assert not report["automatic_live_promotion"]
+
+
+def test_readiness_exposes_failed_requests_without_erasing_recovered_sources():
+    summary = {
+        "source_stats": {
+            "bzzoiro": {"enabled": True, "requests": 4, "response_errors": 3,
+                        "http_statuses": [410, 410, 410], "cached_matches": 1,
+                        "v2_native": {"requests": 1, "errors": 0}},
+            "sstats": {"enabled": True, "requests": 33, "response_errors": 0},
+            "unconfigured": {"enabled": False, "requests": 0},
+            "other": {"enabled": True, "requests": 2, "response_errors": 1,
+                      "http_statuses": [429, 200], "cached_matches": 5},
+        },
+        "totals_trial": {"settled": 211, "paper_roi_pct": 1},
+        "prospective_validation": {"live_ready": True},
+    }
+    report = assess(summary, {"near": 41, "near_ready": 24})
+    issues = report["provider_request_issues"]
+    assert set(issues) == {"bzzoiro", "other"}
+    assert issues["bzzoiro"]["http_error_statuses"] == [410]
+    assert issues["bzzoiro"]["response_errors"] == 3
+    assert issues["bzzoiro"]["cached_matches"] == 1
+    assert issues["other"]["http_error_statuses"] == [429]
+    assert not report["provider_failures"]  # Partial errors are not a total provider outage.
+    assert report["data_status"] == "degraded"
+
+
+def test_native_request_errors_are_reported_without_double_counting():
+    summary = {
+        "source_stats": {
+            "bzzoiro": {"enabled": True, "requests": 1, "response_errors": 1,
+                        "v2_native": {"errors": 1, "blocked_status": 403}},
+            "sstats": {"enabled": True, "runtime_error": "provider_deadline"},
+        },
+        "prospective_validation": {"live_ready": True},
+    }
+    report = assess(summary, {"near": 10, "near_ready": 10})
+    assert report["provider_request_issues"]["bzzoiro"] == {
+        "response_errors": 1, "native_response_errors": 1,
+        "http_error_statuses": [403], "requests": 1, "cached_matches": None,
+    }
+    assert report["provider_failures"] == {"sstats": "provider_deadline"}
+    assert report["data_status"] == "degraded"
+    assert "provider_deadline_or_runtime_error" in report["blockers"]
