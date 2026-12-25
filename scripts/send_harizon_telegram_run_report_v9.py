@@ -14,6 +14,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from app.services.runtime_error_diagnostics import runtime_error_from_log
+
 V8_PATH = Path(__file__).with_name("send_harizon_telegram_run_report_v8.py")
 EXPORT_DIR = Path(".data/exports")
 V9_STATUS_PATH = EXPORT_DIR / "latest-harizon-telegram-run-report-v9-status.json"
@@ -129,8 +131,24 @@ def _counts(payload: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _runtime_error_from_log() -> dict[str, str]:
+    return runtime_error_from_log(EXPORT_DIR / "latest-run-bot.log")
+
+
+def _runtime_error_block(payload: dict[str, Any]) -> str:
+    diagnostics = payload.get("diagnostics")
+    error = diagnostics.get("runtime_error") if isinstance(diagnostics, dict) else None
+    if not isinstance(error, dict) or not error.get("reason"):
+        return ""
+    # This is log evidence, not proof of a new prediction or its publication.
+    return f"⚠️ Runtime error (по журналу): {error['reason']} — {error.get('detail', '')}"
+
+
 def build_payload() -> dict[str, Any]:
     payload = _base_build_payload()
+    runtime_error = _runtime_error_from_log()
+    if runtime_error:
+        payload.setdefault("diagnostics", {})["runtime_error"] = runtime_error
     payload["version"] = "harizon-telegram-report-v9-rules-ab-contract"
     payload.setdefault("diagnostics", {})["ab_tier_contract"] = {
         "A": {"min_odds_sources": 2, "min_bookmakers": 2, "min_context_sources": 2},
@@ -206,7 +224,9 @@ def _rewrite_contract_lines(text: str, counts: dict[str, int]) -> str:
 
 def render(payload: dict[str, Any]) -> str:
     text = _base_render(payload)
-    return _rewrite_contract_lines(text, _counts(payload))
+    rendered = _rewrite_contract_lines(text, _counts(payload))
+    error_block = _runtime_error_block(payload)
+    return f"{rendered}\n{error_block}" if error_block else rendered
 
 
 v8.v7.v5.build_payload = build_payload
