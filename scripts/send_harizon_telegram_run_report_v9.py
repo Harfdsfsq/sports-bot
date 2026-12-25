@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """HARIZON Telegram run report v9.
 
 A/B publication-contract renderer from Правила.txt:
@@ -7,6 +5,8 @@ A/B publication-contract renderer from Правила.txt:
 - B-tier: 1 line/odds source, 2 bookmaker/price confirmations, 1 context;
 - line movement/value/xG/quality and price-integrity still apply to both.
 """
+
+from __future__ import annotations
 
 import importlib.util
 import json
@@ -149,6 +149,42 @@ def _rewrite_contract_lines(text: str, counts: dict[str, int]) -> str:
             continue
         out.append(line)
     return "\n".join(out)
+
+
+def is_real_pool_filter(name: Any) -> bool:
+    """A source-pool counter is not a rejection count."""
+    label = str(name or "")
+    return label.endswith(("_stale_or_outside_window", "_not_in_day_inventory", "_prefilter"))
+
+
+def pool_filter_counts(counts: Any) -> dict[str, int]:
+    if not isinstance(counts, dict):
+        return {}
+    return {str(key): _as_int(value) for key, value in counts.items()
+            if is_real_pool_filter(key) and _as_int(value) > 0}
+
+
+filtered_pool_filter_counts = pool_filter_counts
+
+
+def _strip_controlled_pool_block(text: str) -> str:
+    """Remove only the old pool-filter section, preserving later report headings."""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    in_pool = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("🧯 Controlled fallback pool filter"):
+            in_pool = True
+            continue
+        if in_pool:
+            if not stripped:
+                continue
+            if stripped.startswith(("•", "-", "–")) or line.startswith((" ", "\t")):
+                continue
+            in_pool = False
+        out.append(line)
+    return "".join(out)
 
 
 def render(payload: dict[str, Any]) -> str:

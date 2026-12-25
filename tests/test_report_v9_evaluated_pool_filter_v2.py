@@ -18,3 +18,9 @@ def test_strip_pool_block_when_fallback_evaluated():
     stripped = _strip_controlled_pool_block(text)
     assert "Controlled fallback pool filter" not in stripped
     assert "📌 Вывод" in stripped
+
+
+def test_strip_pool_block_preserves_next_section_and_plain_text():
+    text = "Headline\n🧯 Controlled fallback pool filter\n• Obsolete counter\n\n📡 Источники\n• Provider stats\n📌 Вывод\nSummary\n"
+    assert _strip_controlled_pool_block(text) == "Headline\n📡 Источники\n• Provider stats\n📌 Вывод\nSummary\n"
+    assert _strip_controlled_pool_block("Unrelated\n") == "Unrelated\n"

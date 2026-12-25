@@ -22,3 +22,10 @@ def test_generated_match_key_variants_include_sorted_runtime_key():
     }
     variants = generated_match_key_variants(row)
     assert "soccer|1 slovacko|banik ostrava|2026-05-30" in variants
+
+
+def test_diagnostic_alias_uses_utc_and_does_not_guess_missing_kickoff():
+    row = {"home_team": "Alpha FC", "away_team": "Beta FK", "kickoff_utc": "2026-12-25T00:20:00+03:00"}
+    assert "soccer|alpha|beta|2026-12-24" in generated_match_key_variants(row)
+    row["kickoff_utc"] = "invalid"
+    assert generated_match_key_variants(row) == set()
