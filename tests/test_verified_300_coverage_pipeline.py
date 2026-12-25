@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from app.providers.allsportsapi import AllSportsApiOddsProvider
 from app.services import allsportsapi_full_cohort_patch as allsports_patch
 from app.services import daily_coverage_full_inventory_provider_patch as full_scope_patch
@@ -81,17 +83,29 @@ def test_selector_keeps_best_partial_rows_and_rotates_exploration(monkeypatch) -
     assert first_keys != second_keys
 
 
-def test_assignments_target_all_300_uncovered_rows(monkeypatch) -> None:
+@pytest.mark.parametrize("focused", [False, True])
+def test_assignments_target_all_300_uncovered_rows(monkeypatch, focused) -> None:
+    monkeypatch.setenv("FOCUSED_ALPHA_PROVIDER_ROUTING_ENABLED", str(focused).lower())
+    monkeypatch.setenv("FOCUSED_ALPHA_ODDS_REFRESH_MATCHES", "40")
+    monkeypatch.setenv("FOCUSED_ALPHA_CONTEXT_ENRICH_MATCHES", "30")
+    monkeypatch.setenv("FOCUSED_ALPHA_ODDS_API_IO_OFFERS_BUDGET", "40")
+    monkeypatch.setenv("FOCUSED_ALPHA_SSTATS_CONTEXT_BUDGET", "30")
     monkeypatch.setenv("SSTATS_PARI_DETAIL_MATCH_LIMIT", "300")
     monkeypatch.setenv("BZZOIRO_RUNTIME_DETAIL_MATCH_LIMIT", "300")
     monkeypatch.setenv("SPORTLOGIC_MATCH_LIMIT", "300")
     assignments = build_assignments([_row(index) for index in range(300)], 3)
-    assert len(assignments["odds_api_io"]["offers"]) == 300
-    assert len(assignments["sstats_pari"]["offers"]) == 300
-    assert len(assignments["bzzoiro"]["offers"]) == 300
-    assert len(assignments["sstats"]["context"]) == 300
-    assert len(assignments["bzzoiro"]["context"]) == 300
-    assert len(assignments["espn"]["context"]) == 300
+    if focused:
+        assert len(assignments["odds_api_io"]["offers"]) == 40
+        assert len(assignments["sstats"]["context"]) == 30
+        assert len({key for roles in assignments.values() for key in roles.get("offers", [])}) <= 40
+        assert len({key for roles in assignments.values() for key in roles.get("context", [])}) <= 30
+    else:
+        assert len(assignments["odds_api_io"]["offers"]) == 300
+        assert len(assignments["sstats_pari"]["offers"]) == 300
+        assert len(assignments["bzzoiro"]["offers"]) == 300
+        assert len(assignments["sstats"]["context"]) == 300
+        assert len(assignments["bzzoiro"]["context"]) == 300
+        assert len(assignments["espn"]["context"]) == 300
 
 
 def test_full_day_provider_scope_does_not_expand_candidate_window(monkeypatch) -> None:
