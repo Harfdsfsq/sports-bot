@@ -421,3 +421,41 @@ def test_targeted_selection_caps_fixtures_and_queried_team_ids(tmp_path,monkeypa
     assert report['eligible_targets']==10 and report['selected_targets']==8
     assert report['available_bound_teams']==20 and report['bound_teams']==16
     assert calls[0]['Team']==','.join(str(i) for i in range(14,30))
+
+
+@pytest.mark.parametrize("native_enabled,cap,expected_calls", [
+    ("true", 2, 1),
+    ("true", 0, 0),
+    ("false", 2, 0),
+])
+def test_daily_provider_never_calls_retired_v1(tmp_path, monkeypatch, native_enabled, cap, expected_calls):
+    from tests.test_native_data_expansion import client_patch
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PUBLICATION_PROFILE", "daily_quality")
+    monkeypatch.setenv("BZZOIRO_V2_NATIVE_ENRICHMENT_ENABLED", native_enabled)
+    monkeypatch.setenv("BZZOIRO_V2_NATIVE_MATCH_LIMIT", "0")
+    monkeypatch.setenv("BZZOIRO_MAX_HTTP_REQUESTS_PER_RUN", str(cap))
+    now = datetime.now(UTC)
+    match = fixture(now)
+    calls = []
+
+    def retired(*args, **kwargs):
+        pytest.fail("Daily pipeline must not open a v1 client")
+
+    def response(url, params):
+        calls.append(url)
+        assert url == "https://sports.bzzoiro.com/api/v2/predictions/"
+        return 200, {"results": [prediction(now)], "next": None}
+
+    monkeypatch.setattr("app.providers.bzzoiro.BudgetedAsyncClient", retired)
+    client_patch(monkeypatch, "app.services.bzzoiro_free_enrichment", response)
+    provider = BzzoiroContextProvider(SimpleNamespace(bzzoiro_api_key="test-only"))
+    contexts, stats, _ = asyncio.run(provider.fetch_context([match]))
+    assert len(calls) == expected_calls
+    assert bool(contexts) == bool(expected_calls)
+    assert stats["requests"] == expected_calls
+    assert stats["api_version"] == "v2"
+    assert stats["contexts_built"] == len(contexts)
+    if contexts:
+        assert contexts[match.match_key].details["bzzoiro_api_version"] == "v2"
