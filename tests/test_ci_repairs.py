@@ -68,16 +68,30 @@ def test_self_history_parses_iso_times_and_excludes_old_archives(tmp_path, monke
     assert stats["history_matches_used"] == (0 if old else 1)
 
 
-def test_v14_entry_point_uses_supported_base_report(monkeypatch):
+def test_v14_entry_point_uses_supported_base_report(monkeypatch, tmp_path):
     from scripts import send_harizon_telegram_run_report_v14 as report
 
     called = []
-    base = SimpleNamespace(build_payload=lambda: {}, main=lambda: called.append("main") or 0)
+    base = SimpleNamespace(
+        build_payload=lambda: {"coverage": {}, "funnel": {}},
+        render=lambda payload: called.append("render") or "base report",
+    )
+
+    def main():
+        called.append("main")
+        text = base.render(base.build_payload())
+        assert "Свежесть основной воронки не подтверждена" in text
+        assert "base report" in text
+        return 0
+
+    base.main = main
+    monkeypatch.setattr(report, "EXPORT", tmp_path)
+    monkeypatch.setattr(report, "DEBUG", tmp_path / "debug.json")
     monkeypatch.setattr(report.v13, "_refresh_truth", lambda: None)
     monkeypatch.setattr(report.v13, "_load_v5", lambda: base)
     monkeypatch.setattr("scripts.repair_synthetic_publication_timestamps.repair_exports", lambda: None)
     assert report.main() == 0
-    assert called == ["main"]
+    assert called == ["main", "render"]
 
 
 def test_market_implied_xg_is_never_independent_confirmation(monkeypatch):
