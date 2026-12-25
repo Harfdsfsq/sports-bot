@@ -456,7 +456,8 @@ class DailyMatchRegistry:
                 refresh_soon = (
                     role == "context"
                     and provider != "weather"
-                    and minutes <= 240
+                    and (minutes <= 240 or (bulk and provider == "sstats"))
+                    and buffer > 0
                     and observed is not None
                     and self.now - observed >= timedelta(minutes=360 - buffer)
                 )
