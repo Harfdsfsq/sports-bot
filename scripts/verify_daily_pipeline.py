@@ -18,6 +18,7 @@ TESTS = (
     "goal_research",
     "totals_strategy_lab",
     "inventory_identity_integrity",
+    "inventory_provider_recovery",
     "branch_state_migration",
     "coverage_result_repairs",
     "free_api_enrichment",
