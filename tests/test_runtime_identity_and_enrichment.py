@@ -98,3 +98,96 @@ def test_same_day_kickoff_collision_is_visible_but_never_transfers_evidence(tmp_
     r.registry.data["matches"].pop(match_identity(second))
     assert len(r.registry.runtime_matches()) == 1
     assert r.registry.cached("sstats", "context", first)
+
+
+def _rescheduled_pair(now):
+    def metadata(kickoff, refresh, with_odds):
+        raw = {
+            "id": 123, "date": kickoff.isoformat(), "dateUtc": int(kickoff.timestamp()),
+            "homeTeam": {"id": 11, "name": "Home"},
+            "awayTeam": {"id": 12, "name": "Away"},
+        }
+        result = {
+            "provider_source_ids": {"sstats": "123"},
+            "sstats_fixture": raw,
+            "day_inventory_refresh": {"last_fixture_refresh_utc": refresh.isoformat()},
+        }
+        if with_odds:
+            result["provider_source_ids"]["odds_api_io"] = "456"
+            result["raw_event"] = {"id": 456, "home": "Home", "away": "Away",
+                                   "date": kickoff.isoformat(), "status": "pending"}
+        return result
+
+    old_kickoff, new_kickoff = now + timedelta(hours=5), now + timedelta(hours=2)
+    old = replace(fixture(now), commence_time=old_kickoff,
+                  metadata=metadata(old_kickoff, now - timedelta(hours=6), False))
+    new = replace(fixture(now), commence_time=new_kickoff,
+                  metadata=metadata(new_kickoff, now - timedelta(minutes=10), True))
+    return old, new
+
+
+@pytest.mark.parametrize("problem", [
+    "none", "same_refresh", "reversed_team_ids", "wrong_odds_id", "wrong_odds_time",
+    "wrong_odds_team", "old_confirmed_by_other_source", "future_refresh", "old_publication",
+    "ambiguous_third", "wrong_sstats_timestamp", "old_independent_evidence",
+])
+def test_rescheduled_fixture_requires_newer_independent_evidence(tmp_path, problem):
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    old, new = _rescheduled_pair(now)
+    registry = DailyMatchRegistry(tmp_path / "registry.json", now)
+    if problem == "same_refresh":
+        new.metadata["day_inventory_refresh"] = old.metadata["day_inventory_refresh"]
+    elif problem == "reversed_team_ids":
+        new.metadata["sstats_fixture"]["homeTeam"]["id"] = 12
+    elif problem == "wrong_odds_id":
+        new.metadata["raw_event"]["id"] = 999
+    elif problem == "wrong_odds_time":
+        new.metadata["raw_event"]["date"] = old.commence_time.isoformat()
+    elif problem == "wrong_odds_team":
+        new.metadata["raw_event"]["home"] = "Home U21"
+    elif problem == "old_confirmed_by_other_source":
+        old.metadata["provider_source_ids"]["odds_api_io"] = "777"
+    elif problem == "future_refresh":
+        new.metadata["day_inventory_refresh"]["last_fixture_refresh_utc"] = (now + timedelta(hours=1)).isoformat()
+    elif problem == "wrong_sstats_timestamp":
+        new.metadata["sstats_fixture"]["dateUtc"] = int(old.commence_time.timestamp())
+    registry.sync([old])
+    old_entry = registry.data["matches"][match_identity(old)]
+    old_entry["evidence"]["sstats:context"] = {"old_receipt": True}
+    if problem == "old_independent_evidence":
+        old_entry["evidence"]["odds_api_io:offers"] = {"old_receipt": True}
+    if problem == "old_publication":
+        old_entry["publication"] = {"match_id": match_identity(old)}
+    items = [new]
+    if problem == "ambiguous_third":
+        third = replace(old, commence_time=old.commence_time + timedelta(minutes=10))
+        items.append(third)
+    registry.sync(items)
+    assert old_entry["evidence"]["sstats:context"] == {"old_receipt": True}
+    assert registry.data["matches"][match_identity(new)]["evidence"] == {}
+    if problem == "none":
+        assert set(m.commence_time for m in registry.matches()) == {new.commence_time}
+        assert len(registry.runtime_matches()) == 1
+        assert registry.rescheduled_fixture_records()[match_identity(old)]["replacement_match_id"] == match_identity(new)
+        # Reopening/refreshing must retain original evidence but not transfer it.
+        restored = DailyMatchRegistry(registry.path, now)
+        assert len(restored.runtime_matches()) == 1
+        assert len(restored.data["matches"]) == 2
+    else:
+        assert not registry.rescheduled_fixture_records()
+        assert len(registry.matches()) >= 2
+        assert not registry.runtime_matches()
+
+
+def test_reschedule_conflict_reopens_if_stale_kickoff_is_newly_reported(tmp_path):
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    old, new = _rescheduled_pair(now)
+    registry = DailyMatchRegistry(tmp_path / "registry.json", now)
+    registry.sync([old, new])
+    assert len(registry.runtime_matches()) == 1
+    old.metadata["day_inventory_refresh"]["last_fixture_refresh_utc"] = now.isoformat()
+    registry.sync([old])
+    # A new contradictory observation invalidates the previous suppression.
+    assert not registry.rescheduled_fixture_records()
+    assert len(registry.matches()) == 2 and not registry.runtime_matches()
+    assert not registry.data["superseded_fixture_records"]
