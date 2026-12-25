@@ -223,8 +223,94 @@ class DailyMatchRegistry:
             row["metadata"]["sstats_game_id"] = ids["sstats"]
         return Match(**row)
 
+    def rescheduled_fixture_records(self):
+        """Suppress only stale single-source schedules, retaining all original receipts.
+
+        Same provider ID alone cannot establish the new kickoff. The newer
+        snapshot must contain the same ordered SStats team IDs and a separate
+        matched odds-provider fixture with the identical new kickoff.
+        """
+        from app.services.fixture_identity import same_team_identity
+
+        entries = self.data["matches"]
+        groups: dict[str, list[str]] = {}
+        for key, entry in entries.items():
+            source_id = str(entry.get("provider_ids", {}).get("sstats") or "").strip()
+            if source_id:
+                groups.setdefault(source_id, []).append(key)
+        published = {p.get("match_id") for p in self.data.get("published", [])}
+        superseded = {}
+
+        def snapshot(entry, source_id):
+            row = entry["match"]
+            metadata = row.get("metadata") or {}
+            raw = metadata.get("sstats_fixture") or {}
+            refresh = metadata.get("day_inventory_refresh") or {}
+            if not isinstance(raw, dict) or not isinstance(refresh, dict):
+                return None
+            observed = parse_time(refresh.get("last_fixture_refresh_utc"))
+            kickoff = parse_time(row.get("commence_time"))
+            if (
+                row.get("sport_key") != "soccer" or str(raw.get("id")) != source_id
+                or not observed or observed > self.now or not kickoff
+                or parse_time(raw.get("date")) != kickoff
+                or raw.get("dateUtc") != int(kickoff.timestamp())
+            ):
+                return None
+            ids = []
+            for side in ("home", "away"):
+                team = raw.get(side + "Team") or {}
+                if not isinstance(team, dict) or not same_team_identity(row[side + "_team"], [team.get("name") or ""]):
+                    return None
+                team_id = str(team.get("id") or "")
+                if not team_id.isdecimal() or int(team_id) <= 0:
+                    return None
+                ids.append(team_id)
+            if ids[0] == ids[1]:
+                return None
+            return observed, kickoff, tuple(ids)
+
+        for source_id, keys in groups.items():
+            if len(keys) != 2:
+                continue
+            left, right = keys
+            a, b = snapshot(entries[left], source_id), snapshot(entries[right], source_id)
+            if not a or not b or a[0] == b[0] or a[1] == b[1] or a[2] != b[2]:
+                continue
+            stale, replacement, old, new = (left, right, a, b) if a[0] < b[0] else (right, left, b, a)
+            old_entry, new_entry = entries[stale], entries[replacement]
+            if (
+                old[1].astimezone(TZ).date() != new[1].astimezone(TZ).date()
+                or stale in published or old_entry.get("publication")
+                or set(old_entry.get("provider_ids", {})) != {"sstats"}
+                or any(not name.startswith("sstats:") for name in old_entry.get("evidence", {}))
+            ):
+                continue
+            row = new_entry["match"]
+            odds_id = str(new_entry.get("provider_ids", {}).get("odds_api_io") or "")
+            odds = (row.get("metadata") or {}).get("raw_event") or {}
+            if (
+                not odds_id.isdecimal() or int(odds_id) <= 0 or not isinstance(odds, dict)
+                or str(odds.get("id")) != odds_id or parse_time(odds.get("date")) != new[1]
+                or not same_team_identity(row["home_team"], [odds.get("home") or ""])
+                or not same_team_identity(row["away_team"], [odds.get("away") or ""])
+            ):
+                continue
+            superseded[stale] = {
+                "replacement_match_id": replacement,
+                "sstats_id": source_id,
+                "odds_api_io_id": odds_id,
+                "previous_kickoff_utc": old[1].isoformat(),
+                "confirmed_kickoff_utc": new[1].isoformat(),
+                "previous_observed_at_utc": old[0].isoformat(),
+                "confirmed_observed_at_utc": new[0].isoformat(),
+                "reason": "newer_sstats_and_independent_odds_fixture",
+            }
+        return superseded
+
     def matches(self):
-        return [self._match_from_entry(entry) for entry in self.data["matches"].values()]
+        superseded = self.rescheduled_fixture_records()
+        return [self._match_from_entry(entry) for key, entry in self.data["matches"].items() if key not in superseded]
 
     def actionable_gaps(self):
         rows = []
@@ -662,6 +748,7 @@ class DailyMatchRegistry:
         conflicts = self.runtime_conflicts()
         result = {
             "runtime_identity_quarantined": sum(len(rows) for rows in conflicts.values()),
+            "superseded_fixture_records": len(self.rescheduled_fixture_records()),
             "near_runtime_identity_quarantined": 0,
             "inventory": sum(m.commence_time.astimezone(TZ).date().isoformat() == self.date for m in self.matches()),
             "line": 0,
@@ -797,5 +884,6 @@ class DailyMatchRegistry:
         return result
 
     def save(self):
+        self.data["superseded_fixture_records"] = self.rescheduled_fixture_records()
         self.data["issues"] = self.data["issues"][-100:]
         write_json(self.path, self.data)

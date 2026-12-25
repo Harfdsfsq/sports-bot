@@ -80,6 +80,8 @@ def test_forward_comparison_preserves_refusals_and_counts_returns_separately():
     assert second["new"] == 0 and second["losses_avoided"] == 1 and second["wins_skipped"] == 0
     assert second["filtered"]["wins"] == 1 and second["filtered"]["pushes"] == 1
     assert second["baseline"]["settled"] == 3 and second["filtered"]["settled"] == 2
+    assert second["baseline"]["settled_match_days"] == second["filtered"]["settled_match_days"] == 1
+    assert second["filtered"]["roi_interval_95"] is None
     assert second["filtered"]["closing_price"]["measured"] == 1
     assert second["filtered"]["closing_price"]["coverage_pct"] == 50
     assert second["filtered"]["roi_at_lower_entry_odds_pct"]["1.0"] == pytest.approx(58.9)
@@ -121,6 +123,8 @@ def test_price_gate_can_reject_a_likely_outcome_and_accept_a_lower_probability_a
     later = run(history, NOW + timedelta(hours=4), closing_quotes={})["forward_price_gate"]
     assert later["losses_avoided"] == later["added_by_price"]["wins"] == 1
     assert later["wins_skipped"] == 0 and later["price_filter"]["wins"] == 1
+    assert later["price_filter"]["settled_match_days"] == 1
+    assert later["price_filter"]["roi_interval_95"] is None
 
 
 def test_price_gate_requires_both_sides_of_reference_to_be_fresh_at_decision():
@@ -131,3 +135,21 @@ def test_price_gate_requires_both_sides_of_reference_to_be_fresh_at_decision():
     assert pick["reason"] == "selected"
     assert price_gate(row, pick, NOW + timedelta(minutes=2))["reason"] == "missing_independent_quote"
     assert price_gate(row, pick, NOW + timedelta(minutes=16))["reason"] == "entry_quote_expired"
+
+
+def test_day_block_intervals_keep_pushes_and_calendar_days():
+    from app.services.totals_loss_review import day_block_summary
+
+    day = datetime(2026, 12, 1, 23, 0, tzinfo=UTC)
+    pick = {"point": 2.0, "side": "under", "odds": 2.2}
+    rows = []
+    for index in range(12):
+        kickoff = day + timedelta(days=index)
+        rows.extend([(kickoff, pick, 1), (kickoff, pick, 2), (kickoff, pick, 3)])
+    report = day_block_summary(rows)
+    assert report["settled_match_days"] == 12
+    interval = report["roi_interval_95"]
+    assert interval["blocks"] == 12 and interval["exploratory"]
+    assert interval["low"] == pytest.approx((1.2 + 0 - 1) / 3)
+    assert interval["high"] == pytest.approx(interval["low"])
+    assert day_block_summary(rows[:3]) == {"settled_match_days": 1, "roi_interval_95": None}
