@@ -49,6 +49,51 @@ def declare(history, now, *, rules=None, code_hash=None):
     return state
 
 
+
+def reliability_diagnostics(rows, model):
+    """Fixed probability bins on exactly the frozen, paired, non-push cohort.
+
+    Descriptive only: these are calibration observations, not a new fit,
+    strategy selection, or live-admission decision.
+    """
+    bins = [[] for _ in range(5)]
+    for row in rows:
+        if row.get("status") != "resolved":
+            continue
+        anchor = row["anchor"]
+        if row["total"] == anchor["point"]:
+            continue
+        p, market = anchor[model], anchor["market"]
+        y = int(row["total"] > anchor["point"])
+        bins[min(4, int(p * 5))].append((p, market, y))
+    output = []
+    for index, values in enumerate(bins):
+        count = len(values)
+        model_score = sum((p - y) ** 2 for p, _, y in values) / count if count else None
+        market_score = sum((m - y) ** 2 for _, m, y in values) / count if count else None
+        output.append({
+            "lower": index / 5,
+            "upper": (index + 1) / 5,
+            "paired_count": count,
+            "over_count": sum(y for _, _, y in values),
+            "mean_model_probability": sum(p for p, _, _ in values) / count if count else None,
+            "mean_market_probability": sum(m for _, m, _ in values) / count if count else None,
+            "observed_over_fraction": sum(y for _, _, y in values) / count if count else None,
+            "model_brier": model_score,
+            "market_brier": market_score,
+            "brier_difference": model_score - market_score if count else None,
+        })
+    return {
+        "model": model,
+        "unit": "fraction",
+        "basis": "frozen_resolved_non_push_anchor_pairs",
+        "bin_policy": "fixed_20_percentage_point_model_probability_bins",
+        "paired_count": sum(item["paired_count"] for item in output),
+        "descriptive_only": True,
+        "bins": output,
+    }
+
+
 def evaluate(history, now, *, rules=None, code_hash=None, clv=None):
     rules = rules or policy()
     code_hash = code_hash or fingerprint(rules)
@@ -198,6 +243,7 @@ def evaluate(history, now, *, rules=None, code_hash=None, clv=None):
         "unversioned_excluded": unversioned,
         "pipeline_revisions": dict(Counter(r.get("pipeline_hash", "unknown") for r in rows)),
         "metrics": metrics,
+        "calibration_diagnostics": reliability_diagnostics(rows, model),
         "overdue": len(overdue),
         "invalid_observations": invalid,
         "overdue_fraction": overdue_fraction,
