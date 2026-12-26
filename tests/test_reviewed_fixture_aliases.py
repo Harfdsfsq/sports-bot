@@ -158,3 +158,34 @@ def test_chile_alias_merge_keeps_verified_history_route_and_pari_identity(tmp_pa
     cached = registry.cached("sstats", "context", merged)
     assert cached.payload["away_recent"][0]["team"] == "U. Catolica"
     assert cached.details["daily_evidence_observed_at"] == (NOW - timedelta(minutes=10)).isoformat()
+
+
+def exact_reviewed_pairs():
+    from app.services.reviewed_fixture_aliases import rules
+
+    return [rule for rule in rules() if rule.get("fixture_scope")]
+
+
+@pytest.mark.parametrize("rule", exact_reviewed_pairs(), ids=lambda rule: rule["review"]["provider_ids"]["sstats"])
+def test_witnessed_single_fixture_scope_never_generalizes_to_other_matches(tmp_path, rule):
+    scope = rule["fixture_scope"]
+    h, a = scope["home_names"], scope["away_names"]
+    first, second = matches(h[0], a[0], h[-1], a[-1])
+    start = datetime.fromisoformat(scope["kickoff_utc"])
+    first = replace(first, commence_time=start, league_name=rule["league_names"][0])
+    second = replace(second, commence_time=start, league_name=rule["country_qualified_leagues"][0])
+    first.metadata["sstats_fixture"]["season"]["league"]["country"]["code"] = rule["country"]
+    for row in (first, second):
+        row.metadata["provider_source_ids"]["sstats_pari"] = rule["review"]["provider_ids"]["sstats_pari"]
+    assert scoped_fixture_alias_match(first, fixture_view(second))
+    new_start = start + timedelta(days=7)
+    assert not scoped_fixture_alias_match(replace(first, commence_time=new_start), fixture_view(replace(second, commence_time=new_start)))
+    assert not scoped_fixture_alias_match(replace(first, away_team="Unrelated opponent"),
+                                          fixture_view(replace(second, away_team="Unrelated opponent")))
+    assert not scoped_fixture_alias_match(first, fixture_view(replace(second, commence_time=start + timedelta(minutes=1))))
+    assert not scoped_fixture_alias_match(first, fixture_view(replace(second, away_team=second.away_team + " U21")))
+    registry = DailyMatchRegistry(tmp_path / "scoped.json", start - timedelta(hours=2))
+    registry.sync([first, second])
+    assert len(registry.matches()) == 1
+    assert not registry.has_role(registry.matches()[0], "offers")
+    assert not registry.data["published"]

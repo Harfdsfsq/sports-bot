@@ -54,6 +54,16 @@ def scoped_fixture_alias_match(match, event):
     for rule in rules():
         if times[0].year not in rule["years"]:
             continue
+        # Most rules apply to other kickoffs. Reject those before normalizing
+        # league and team names during the repeated registry comparisons.
+        fixture_scope = rule.get("fixture_scope")
+        if fixture_scope is not None:
+            try:
+                scoped_kickoff = datetime.fromisoformat(fixture_scope["kickoff_utc"].replace("Z", "+00:00"))
+            except (TypeError, ValueError, KeyError, AttributeError):
+                continue
+            if scoped_kickoff.tzinfo is None or times[0] != scoped_kickoff:
+                continue
         names = {canonicalize_league_name(n) for n in rule["league_names"]}
         qualified = {canonicalize_league_name(n) for n in rule["country_qualified_leagues"]}
         leagues = [canonicalize_league_name(view.get("league") or "") for view in (a, b)]
@@ -63,6 +73,19 @@ def scoped_fixture_alias_match(match, event):
                or (league not in qualified and view.get("country") != rule["country"])
                for view, league in zip((a, b), leagues, strict=True)):
             continue
+        # A reviewed single-fixture crosswalk is deliberately not a permanent
+        # club alias. Constrain the exact kickoff and both ordered participants.
+        if fixture_scope is not None:
+            try:
+                if any(
+                    canonicalize_team_name(view.get(side) or "") not in {
+                        canonicalize_team_name(n) for n in fixture_scope[side + "_names"]
+                    }
+                    for view in (a, b) for side in ("home", "away")
+                ):
+                    continue
+            except (TypeError, ValueError, KeyError, AttributeError):
+                continue
         groups = [{canonicalize_team_name(n) for n in group} for group in rule["team_groups"]]
         changed, valid = False, True
         for side in ("home", "away"):
