@@ -1005,8 +1005,11 @@ class DailyQualityRunner(PredictionRunner):
             )
             from app.services.system_readiness import assess
 
+            decision_coverage = getattr(self, "decision_coverage", None)
             summary["system_readiness"] = assess(
-                summary, getattr(self, "decision_coverage", None) or self.registry.coverage()
+                summary,
+                decision_coverage or {"as_of_utc": self.registry.now.isoformat(), **self.registry.coverage()},
+                coverage_scope="decision_window" if decision_coverage else "current_window",
             )
             write_json(".data/exports/latest-system-readiness.json", summary["system_readiness"])
             if self.market_monitor:
@@ -1050,7 +1053,7 @@ class DailyQualityRunner(PredictionRunner):
             ]
             summary["daily_quality"] = {
                 "quality_review": quality_review,
-                "coverage": self.registry.coverage(),
+                "coverage": {"as_of_utc": self.registry.now.isoformat(), **self.registry.coverage()},
                 "decision_coverage": getattr(self, "decision_coverage", {}),
                 "next_day_inventory": getattr(self, "next_day_inventory_count", 0),
                 "published_today": self.registry.data["published"],

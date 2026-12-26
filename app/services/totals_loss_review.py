@@ -5,13 +5,14 @@ from __future__ import annotations
 import math
 from collections import Counter, defaultdict
 from copy import deepcopy
-from datetime import timedelta
+from datetime import UTC, timedelta
 from statistics import mean
 
 from app.services.conservative_totals import same_fixture, verified_result
 from app.services.daily_match_registry import parse_time, read_json
 from app.services.totals_strategy_clv import PATH as CLOSING_QUOTES_PATH
 from app.services.totals_strategy_lab import PROTOCOL as SOURCE_PROTOCOL
+from app.services.totals_strategy_lab import cluster_interval
 from app.utils import normalize_bookmaker_name
 
 PROTOCOL = "market-supported-totals-v1"
@@ -163,6 +164,16 @@ def outcomes(settled):
     }
 
 
+def day_block_summary(settled):
+    """Report day-clustered uncertainty for the already frozen paper cohort."""
+    days = defaultdict(list)
+    for kickoff, pick, total in settled:
+        delta = (total - pick["point"]) * (1 if pick["side"] == "over" else -1)
+        pnl = pick["odds"] - 1 if delta > 0 else -1 if delta < 0 else 0
+        days[kickoff.astimezone(UTC).date().isoformat()].append(pnl)
+    return {"settled_match_days": len(days), "roi_interval_95": cluster_interval(days)}
+
+
 def compare(settled):
     baseline = outcomes(settled)
     filtered = outcomes([(p, g) for p, g in settled if p["reason"] == "selected"])
@@ -253,6 +264,7 @@ def run(history, now, *, closing_quotes=None):
 
     settled = []
     gate_settled = {"previous_filter": [], "price_filter": []}
+    day_rows = {group: [] for group in ("baseline", "filtered", "previous_filter", "price_filter")}
     gate_counts = Counter()
     gate_closing = []
     changed = {"rejected_by_price": [], "added_by_price": []}
@@ -276,6 +288,10 @@ def run(history, now, *, closing_quotes=None):
         row = source[0]
         if verified_result(row, now):
             settled.append((decision["pick"], row["total"]))
+            dated = (parse_time(row["kickoff"]), decision["pick"], row["total"])
+            day_rows["baseline"].append(dated)
+            if selected:
+                day_rows["filtered"].append(dated)
             change = closing_price_change(decision, closing_quotes.get(key + "|opponent") or {})
             if change is not None:
                 measurements["baseline"].append(change)
@@ -285,8 +301,10 @@ def run(history, now, *, closing_quotes=None):
                 pair = (decision["pick"], row["total"])
                 if selected:
                     gate_settled["previous_filter"].append(pair)
+                    day_rows["previous_filter"].append(dated)
                 if gate_selected:
                     gate_settled["price_filter"].append(pair)
+                    day_rows["price_filter"].append(dated)
                     if change is not None:
                         gate_closing.append(change)
                 if selected != gate_selected:
@@ -313,6 +331,10 @@ def run(history, now, *, closing_quotes=None):
             "mean_clv_pct": mean(values) if values else None,
         }
     forward = {group: outcomes(values) for group, values in gate_settled.items()}
+    for group in result.keys() & day_rows.keys():
+        result[group].update(day_block_summary(day_rows[group]))
+    for group in forward:
+        forward[group].update(day_block_summary(day_rows[group]))
     forward["previous_filter"]["pending"] = gate_counts.pop("previous_selected", 0) - forward["previous_filter"]["settled"]
     forward["price_filter"]["pending"] = gate_counts["selected"] - forward["price_filter"]["settled"]
     forward["price_filter"]["closing_price"] = {

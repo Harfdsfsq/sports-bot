@@ -476,3 +476,31 @@ def test_duplicate_outcome_id_cannot_cross_periods():
     data["data"][0]["outcomes"].append({"id": 900, "name": "Over", "period": "FirstHalf", "parameter": 2.5})
     definitions = market_definitions(data)
     assert "900" not in definitions and "901" in definitions
+
+
+def test_bulk_context_refresh_prevents_next_day_cliff_without_changing_ttl(tmp_path, monkeypatch):
+    from app.schemas import MatchContext
+
+    monkeypatch.setenv("DAILY_CONTEXT_REFRESH_BUFFER_MINUTES", "30")
+    now = datetime(2026, 12, 25, 19, 2, tzinfo=UTC)
+    registry = DailyMatchRegistry(tmp_path / "registry.json", now)
+    far = [replace(named_match(now, i), commence_time=now + timedelta(hours=12, minutes=i)) for i in range(3)]
+    near = named_match(now, 10)
+    young = replace(named_match(now, 11), commence_time=now + timedelta(hours=12))
+    registry.sync([near, young, *far])
+    for m in [*far, young]:
+        context = MatchContext("sstats", {"HomeTeam": m.home_team, "AwayTeam": m.away_team},
+                               expected_home=1, expected_away=1)
+        age = 120 if m == young else 359
+        registry.record("sstats", "context", [m], {m.match_key: context}, {},
+                        observed_at=now-timedelta(minutes=age))
+    registry.now = now
+    assert registry.cached("sstats", "context", far[0])
+    assert [m.match_key for m in registry.targets("sstats", "context", bulk=False)] == [near.match_key]
+    planned = [m.match_key for m in registry.targets("sstats", "context", limit=3, bulk=True)]
+    assert len(planned) == 3 and planned[0] == near.match_key
+    assert set(planned[1:]) <= {m.match_key for m in far}
+    assert young.match_key not in planned
+    assert registry.cached("sstats", "context", far[0])  # Same unchanged receipt.
+    registry.now = now + timedelta(minutes=2)
+    assert registry.cached("sstats", "context", far[0]) is None
