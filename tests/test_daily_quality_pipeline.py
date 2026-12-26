@@ -1853,3 +1853,26 @@ def test_window_sla_does_not_call_empty_window_complete(tmp_path):
     r.sync([match(r.now)])
     assert r.coverage()['near_missing_to_95'] == 1
     assert r.coverage()['near_coverage_status'] == 'below_target'
+
+
+def test_research_report_distinguishes_skipped_detail_from_settled_results():
+    summary = {
+        "dry_run": True,
+        "goal_research": {
+            "pending": 152,
+            "resolved": 0,
+            "overdue_results": 152,
+            "overdue_reasons": {"provider_postponed": 1},
+            "result_refresh": {"alternative": {
+                "requests": 0,
+                "added": 0,
+                "sstats_detail_archived_other_kickoff_ids_skipped": 132,
+                "sstats_detail_archived_other_kickoff_rows": 152,
+            }},
+        },
+    }
+    text = render(summary)
+    assert "из очереди адресной перепроверки исключено 132 ID" in text
+    assert "Старые прогнозы остаются без результата" in text
+    assert "ожидают результата: 152; проверено: 0" in text
+    assert "источник сообщил о переносе" in text

@@ -461,3 +461,88 @@ def test_recent_filtered_result_gets_one_existing_sstats_slot(tmp_path, monkeypa
     assert [url.rsplit("/", 1)[1] for url, _ in calls] == ["90", "1"]
     assert result["added"] == 0
     assert recent["status"] == "pending"
+
+
+def _archived_sstats_result(history, forecast, kickoff, sid="42"):
+    result = result_row("sstats:1", forecast["home"], forecast["away"], kickoff.isoformat(), 2, 1, "sstats", sid)
+    result["observed_at"] = (kickoff + timedelta(hours=3)).isoformat()
+    history.data["results"][result["id"]] = result
+    history.data["fixture_ids"]["sstats:" + sid] = {
+        "league": "sstats:1",
+        "home": result["home"],
+        "away": result["away"],
+        "kickoff": result["kickoff"],
+    }
+    return result
+
+
+def test_archived_other_kickoff_skips_only_same_provider_detail(tmp_path, monkeypatch):
+    import asyncio
+    import copy
+
+    from app.services.research_result_recovery import recover_alternative_results
+
+    monkeypatch.setenv("DAILY_RESULT_DETAIL_REQUESTS_PER_RUN", "3")
+    history = GoalHistory(tmp_path / "history.json")
+    original = recovery_forecast(NOW - timedelta(days=4))
+    original["source_ids"] = {"sstats": "42"}
+    history.data["forecasts"]["old"] = original
+    _archived_sstats_result(history, original, NOW - timedelta(days=3))
+    before = copy.deepcopy(original)
+    other = recovery_forecast(NOW - timedelta(days=2))
+    other["source_ids"] = {"sstats": "43"}
+    history.data["forecasts"]["other"] = other
+
+    calls = install_recovery_client(monkeypatch, lambda *_: {"matches": []})
+    summary = asyncio.run(recover_alternative_results(
+        history, SimpleNamespace(sstats_api_key="fake", football_data_api_key="fake", enable_openligadb_context=False), NOW,
+    ))
+    assert summary["sstats_detail_archived_other_kickoff_rows"] == 1
+    assert summary["sstats_detail_archived_other_kickoff_ids_skipped"] == 1
+    assert [url for url, _ in calls if "/Games/" in url] == ["https://api.sstats.net/Games/43"]
+    assert any("football-data" in url and kwargs["params"]["dateFrom"] == original["kickoff"][:10] for url, kwargs in calls)
+    assert original == before
+    assert history.run_research([], NOW)["resolved"] == 0
+    assert original["status"] == "pending" and "total" not in original
+
+
+@pytest.mark.parametrize("reason", ["different_team", "conflict", "two_results", "binding_mismatch", "unobserved", "future_observation"])
+def test_archived_kickoff_filter_does_not_skip_unverified_identity(tmp_path, reason):
+    from app.services.research_result_recovery import archived_sstats_kickoff_mismatches
+
+    history = GoalHistory(tmp_path / "history.json")
+    original = recovery_forecast(NOW - timedelta(days=4))
+    original["source_ids"] = {"sstats": "42"}
+    result = _archived_sstats_result(history, original, NOW - timedelta(days=3))
+    if reason == "different_team":
+        original["home"] = "home u19"
+    elif reason == "conflict":
+        result["conflict"] = True
+    elif reason == "two_results":
+        history.data["results"]["duplicate"] = {**result, "id": "duplicate"}
+    elif reason == "binding_mismatch":
+        history.data["fixture_ids"]["sstats:42"]["kickoff"] = original["kickoff"]
+    elif reason == "unobserved":
+        result.pop("observed_at")
+    elif reason == "future_observation":
+        result["observed_at"] = (NOW + timedelta(hours=1)).isoformat()
+    assert archived_sstats_kickoff_mismatches(history, {"42": [original]}, NOW) == {}
+
+
+def test_current_kickoff_remains_eligible_when_old_forecast_has_same_id(tmp_path, monkeypatch):
+    import asyncio
+
+    from app.services.research_result_recovery import recover_alternative_results
+
+    h = GoalHistory(tmp_path / "history.json")
+    older = recovery_forecast(NOW - timedelta(days=4))
+    current = recovery_forecast(NOW - timedelta(days=3))
+    older["source_ids"] = current["source_ids"] = {"sstats": "42"}
+    h.data["forecasts"] = {"old": older, "current": current}
+    _archived_sstats_result(h, older, NOW - timedelta(days=3))
+    calls = install_recovery_client(monkeypatch, lambda *_: {})
+    summary = asyncio.run(recover_alternative_results(h, SimpleNamespace(sstats_api_key="fake", enable_openligadb_context=False), NOW))
+    assert summary["sstats_detail_archived_other_kickoff_rows"] == 1
+    assert summary["sstats_detail_archived_other_kickoff_ids_skipped"] == 0
+    assert len(calls) == 1 and calls[0][0].endswith("/42")
+    assert older["status"] == current["status"] == "pending"

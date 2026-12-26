@@ -67,6 +67,63 @@ def bind_source_ids(history, forecasts):
             f.setdefault("source_ids", {}).setdefault("sstats", next(iter(ids)))
 
 
+def archived_sstats_kickoff_mismatches(history, targets, now):
+    """Diagnose already-archived SStats results at a different kickoff.
+
+    This only avoids redundant detail requests to the same provider. It does
+    not move a forecast, settle it, mark it void, or exclude independent result
+    searches. Ambiguous IDs, disputed scores, or mismatching teams never qualify.
+    """
+    from app.services.goal_research import count
+
+    results = defaultdict(list)
+    for row in history.data.get("results", {}).values():
+        sid = str((row.get("provider_ids") or {}).get("sstats") or "")
+        if sid in targets:
+            results[sid].append(row)
+
+    mismatches = {}
+    bindings = history.data.get("fixture_ids", {})
+    for sid, forecasts in targets.items():
+        rows = results.get(sid, [])
+        binding = bindings.get("sstats:" + sid)
+        if len(rows) != 1 or not isinstance(binding, dict):
+            continue
+        result = rows[0]
+        kickoff = parse_time(result.get("kickoff"))
+        observed = parse_time(result.get("observed_at"))
+        if (
+            result.get("conflict")
+            or "sstats" not in (result.get("sources") or [])
+            or count(result.get("hg")) is None
+            or count(result.get("ag")) is None
+            or not kickoff
+            or not observed
+            or not kickoff + timedelta(hours=2) <= observed <= now
+            or parse_time(binding.get("kickoff")) != kickoff
+            or any(not result.get(key) or binding.get(key) != result.get(key) for key in ("home", "away"))
+        ):
+            continue
+        # Evidence for a different date/time exists only for this exact ordered
+        # pair. Keep the forecast's original time and identity immutable.
+        stale = []
+        for f in forecasts:
+            original = parse_time(f.get("kickoff"))
+            created = parse_time(f.get("created_at"))
+            if (
+                original
+                and created
+                and created < original
+                and created < observed
+                and abs(kickoff - original) > timedelta(minutes=15)
+                and all(f.get(key) == result.get(key) for key in ("home", "away"))
+            ):
+                stale.append(f)
+        if stale:
+            mismatches[sid] = stale
+    return mismatches
+
+
 def due(checks, key, now, hours=24):
     previous = checks.get(key) or {}
     if key.startswith("sstats:") and previous.get("parser_version") != 2:
@@ -97,6 +154,8 @@ async def recover_alternative_results(history, settings, now):
     summary = {"requests": 0, "added": 0, "checks": [], "id_bound": sum(bool(f.get("source_ids")) for f in forecasts)}
     jobs = []
     summary["priority_sstats_targets"] = 0
+    summary["sstats_detail_archived_other_kickoff_rows"] = 0
+    summary["sstats_detail_archived_other_kickoff_ids_skipped"] = 0
     if getattr(settings, "sstats_api_key", None):
         targets = {}
         for f in forecasts:
@@ -104,6 +163,16 @@ async def recover_alternative_results(history, settings, now):
             # Repeating the same source cannot settle its own contradictory scores.
             if sid.isdecimal() and int(sid) > 0 and f.get("resolution_reason") != "conflicting_result":
                 targets.setdefault(sid, []).append(f)
+        mismatch = archived_sstats_kickoff_mismatches(history, targets, now)
+        summary["sstats_detail_archived_other_kickoff_rows"] = sum(len(rows) for rows in mismatch.values())
+        for sid, stale in mismatch.items():
+            stale_objects = {id(row) for row in stale}
+            remaining = [row for row in targets[sid] if id(row) not in stale_objects]
+            if remaining:
+                targets[sid] = remaining
+            else:
+                del targets[sid]
+                summary["sstats_detail_archived_other_kickoff_ids_skipped"] += 1
         keys = sorted(targets, key=lambda sid: ((checks.get("sstats:" + sid) or {}).get("at", ""), sid))
         limit = min(12, max(0, int(os.getenv("DAILY_RESULT_DETAIL_REQUESTS_PER_RUN", "3"))))
         # Reserve one slot within the existing budget for recent filtered picks.

@@ -496,6 +496,8 @@ def render(summary):
                 "conflicting_result": "противоречивые счета",
                 "ambiguous_identity": "неоднозначный матч",
                 "result_observed_before_forecast": "нарушение времени наблюдения",
+                "provider_postponed": "источник сообщил о переносе",
+                "provider_cancelled_review": "отмена у источника требует проверки",
             }
             reasons = research.get("overdue_reasons") or {}
             if reasons:
@@ -514,6 +516,13 @@ def render(summary):
             failures = sum(bool(p.get("error_type")) for p in alternative.get("checks") or [])
             lines.append(
                 f"Адресная и альтернативная проверка: запросов {alternative['requests']}, добавлено результатов {alternative.get('added', 0)}, ошибок {failures}."
+            )
+        if alternative.get("sstats_detail_archived_other_kickoff_ids_skipped"):
+            lines.append(
+                "SStats: из очереди адресной перепроверки исключено "
+                f"{alternative['sstats_detail_archived_other_kickoff_ids_skipped']} ID — "
+                "в архиве есть итог основного времени с тем же ID, но другим временем начала. "
+                "Старые прогнозы остаются без результата; независимая проверка продолжается."
             )
         if research.get("brier") is not None:
             lines.append(
