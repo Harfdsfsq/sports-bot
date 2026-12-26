@@ -191,3 +191,51 @@ def test_reschedule_conflict_reopens_if_stale_kickoff_is_newly_reported(tmp_path
     assert not registry.rescheduled_fixture_records()
     assert len(registry.matches()) == 2 and not registry.runtime_matches()
     assert not registry.data["superseded_fixture_records"]
+
+
+def test_shared_provider_id_review_counts_cards_without_merging_or_moving_receipts(tmp_path):
+    now = datetime(2026, 12, 26, 9, tzinfo=UTC)
+    first = replace(fixture(now), home_team="First Name", away_team="Second Name",
+                    commence_time=now + timedelta(hours=2))
+    alias = replace(first, home_team="Other Home", away_team="Other Away",
+                    commence_time=now + timedelta(hours=2))
+    later = replace(first, home_team="Later Home", away_team="Later Away",
+                    commence_time=now + timedelta(hours=7))
+    different_provider = replace(first, home_team="Separate Home", away_team="Separate Away")
+    registry = DailyMatchRegistry(tmp_path / "registry.json", now)
+    registry.sync([first, alias, later, different_provider])
+    for m, ids in (
+        (first, {"sstats_pari": 42, "odds_api_io": "56"}),
+        (alias, {"sstats_pari": "42", "odds_api_io": "56"}),
+        (later, {"sstats_pari": "42"}),
+        (different_provider, {"bzzoiro": "42"}),
+    ):
+        registry.data["matches"][match_identity(m)]["provider_ids"] = ids
+    before = deepcopy(registry.data)
+    review = registry.shared_provider_id_review()
+    assert len(review) == 2
+    assert {r["provider"] for r in review} == {"sstats_pari", "odds_api_io"}
+    assert all(r["automatic_merge"] is False for r in review)
+    coverage = registry.coverage()
+    assert coverage["inventory"] == 4
+    assert coverage["shared_provider_id_groups"] == 2
+    assert coverage["inventory_shared_provider_id_cards"] == 3
+    assert coverage["near_shared_provider_id_cards"] == 2
+    assert registry.data == before
+
+
+def test_readiness_and_report_distinguish_card_count_from_unresolved_source_ids():
+    from app.services.system_readiness import assess
+    from scripts.send_daily_quality_report import render
+
+    coverage = {"inventory": 300, "near": 10, "near_ready": 10,
+                "inventory_shared_provider_id_cards": 28, "shared_provider_id_groups": 14,
+                "near_shared_provider_id_cards": 6}
+    report = assess({"prospective_validation": {"live_ready": True}}, coverage)
+    assert report["data_status"] == "degraded"
+    assert report["betting_status"] == "paper_only"
+    assert "unresolved_shared_provider_ids" in report["blockers"]
+    rendered = render({"dry_run": True, "daily_quality": {"coverage": coverage}})
+    assert "300 карточек" in rendered
+    assert "28 карточек в 14 группах требуют сверки" in rendered
+    assert "6 карточек с общими ID" in rendered

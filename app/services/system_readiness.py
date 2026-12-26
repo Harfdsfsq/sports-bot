@@ -54,6 +54,9 @@ def assess(summary, coverage, *, coverage_scope: str = "unspecified"):
     blockers = []
     if coverage.get("near_runtime_identity_quarantined", 0):
         blockers.append("conflicting_fixture_times")
+    shared_identity = (_count(coverage.get("near_shared_provider_id_cards")) or 0) > 0
+    if shared_identity:
+        blockers.append("unresolved_shared_provider_ids")
     if failures:
         blockers.append("provider_deadline_or_runtime_error")
     if near is None or ready is None or ready > near:
@@ -66,7 +69,7 @@ def assess(summary, coverage, *, coverage_scope: str = "unspecified"):
         data_status = "degraded"
         blockers.append("joint_coverage_below_90_percent")
     else:
-        data_status = "degraded" if failures or request_issues else "available"
+        data_status = "degraded" if failures or request_issues or shared_identity else "available"
     if trial.get("settled", 0) and (trial.get("paper_roi_pct") or 0) <= 0:
         blockers.append("native_paper_model_not_profitable")
     if not validation.get("live_ready"):

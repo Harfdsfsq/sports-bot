@@ -404,6 +404,34 @@ class DailyMatchRegistry:
         conflicts = self.runtime_conflicts()
         return [m for m in self.matches() if m.match_key not in conflicts]
 
+    def shared_provider_id_review(self):
+        """Detect shared provider IDs after enrichment without merging cards.
+
+        A repeated event ID is a review signal, not proof that the two cards
+        represent one match (or permission to transfer any evidence).
+        Superseded schedules already excluded by matches() remain excluded.
+        """
+        groups = {}
+        for match in self.matches():
+            key = match_identity(match)
+            entry = self.data["matches"][key]
+            for provider, value in entry.get("provider_ids", {}).items():
+                if type(value) not in (str, int) or not str(value).strip():
+                    continue
+                groups.setdefault((provider, str(value).strip()), []).append({
+                    "match_id": key,
+                    "home": match.home_team,
+                    "away": match.away_team,
+                    "kickoff_utc": match.commence_time.isoformat(),
+                    "date_local": match.commence_time.astimezone(TZ).date().isoformat(),
+                    "near": timedelta(minutes=30) <= match.commence_time - self.now <= timedelta(hours=4),
+                })
+        return [
+            {"provider": provider, "provider_event_id": event_id, "automatic_merge": False, "matches": rows}
+            for (provider, event_id), rows in sorted(groups.items())
+            if len(rows) > 1
+        ]
+
     def identity_review(self):
         """Potential feed-name gaps for review only; never transfer evidence."""
         from app.services.fixture_identity import same_team_identity
@@ -755,7 +783,17 @@ class DailyMatchRegistry:
         from app.providers.sstats import market_only_context
 
         conflicts = self.runtime_conflicts()
+        shared = self.shared_provider_id_review()
+        today_shared_cards = {
+            row["match_id"] for group in shared for row in group["matches"] if row["date_local"] == self.date
+        }
+        near_shared_cards = {row["match_id"] for group in shared for row in group["matches"] if row["near"]}
         result = {
+            "shared_provider_id_groups": sum(
+                any(row["date_local"] == self.date for row in group["matches"]) for group in shared
+            ),
+            "inventory_shared_provider_id_cards": len(today_shared_cards),
+            "near_shared_provider_id_cards": len(near_shared_cards),
             "runtime_identity_quarantined": sum(len(rows) for rows in conflicts.values()),
             "superseded_fixture_records": len(self.rescheduled_fixture_records()),
             "near_runtime_identity_quarantined": 0,
