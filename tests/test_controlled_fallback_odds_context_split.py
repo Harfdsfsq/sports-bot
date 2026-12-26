@@ -72,7 +72,10 @@ def test_single_provider_candidate_not_promoted_to_tier_a(monkeypatch):
     assert not ok
     assert tier != "уровень A"
     assert "tier_a_odds_sources_below_min:1/2" in pcf.tier_reasons("A", candidate, metrics)
-    assert any(str(reason).startswith("telegram_publish_odds_sources_guard") or str(reason) == "tier_c_watch_only" for reason in reasons)
+    assert any(
+        str(reason).startswith("telegram_publish_odds_sources_guard") or str(reason) == "tier_c_watch_only"
+        for reason in reasons
+    )
 
 
 def test_proxy_single_source_thresholds_are_recorded(monkeypatch):
@@ -137,7 +140,7 @@ def test_over_total_below_xg_line_is_direction_conflict(monkeypatch):
     assert "xg_direction_conflict" in pcf.hard_reject_reasons(candidate, metrics, {})
 
 
-def test_totals_xg_sanity_reads_nested_sstats_payload(monkeypatch):
+def test_totals_xg_sanity_rejects_unscoped_nested_sstats_payload(monkeypatch):
     monkeypatch.setenv("CONTROLLED_FALLBACK_REQUIRE_MATCH_TIME", "false")
     candidate = _candidate()
     candidate.pop("expected_home", None)
@@ -152,12 +155,11 @@ def test_totals_xg_sanity_reads_nested_sstats_payload(monkeypatch):
 
     metrics = pcf.candidate_metrics(candidate)
 
-    assert metrics["xg_sanity"]["enabled"] is True
-    assert metrics["xg_sanity"]["xg_total"] == 2.5
-    assert "missing_total_xg_sanity" not in pcf.hard_reject_reasons(candidate, metrics, {})
+    assert metrics["xg_sanity"]["enabled"] is False
+    assert "missing_total_xg_sanity" in pcf.hard_reject_reasons(candidate, metrics, {})
 
 
-def test_totals_xg_sanity_uses_nested_total_xg(monkeypatch):
+def test_totals_xg_sanity_rejects_unscoped_total_xg(monkeypatch):
     monkeypatch.setenv("CONTROLLED_FALLBACK_REQUIRE_MATCH_TIME", "false")
     candidate = _candidate()
     candidate.pop("expected_home", None)
@@ -168,10 +170,8 @@ def test_totals_xg_sanity_uses_nested_total_xg(monkeypatch):
 
     metrics = pcf.candidate_metrics(candidate)
 
-    assert metrics["xg_sanity"]["enabled"] is True
-    assert metrics["xg_sanity"]["xg_source"] == "total_xg"
-    assert metrics["xg_sanity"]["xg_total"] == 2.5
-    assert "missing_total_xg_sanity" not in pcf.hard_reject_reasons(candidate, metrics, {})
+    assert metrics["xg_sanity"]["enabled"] is False
+    assert "missing_total_xg_sanity" in pcf.hard_reject_reasons(candidate, metrics, {})
 
 
 def test_market_implied_xg_is_not_reported_as_direction_conflict(monkeypatch):
@@ -204,7 +204,7 @@ def test_market_implied_xg_is_not_reported_as_direction_conflict(monkeypatch):
     assert "xg_direction_conflict" not in pcf.hard_reject_reasons(candidate, metrics, {})
 
 
-def test_b_tier_contract_uses_single_odds_source_but_two_contexts(monkeypatch):
+def test_b_tier_contract_rejects_single_odds_source_and_single_context(monkeypatch):
     monkeypatch.setenv("CONTROLLED_FALLBACK_REQUIRE_MATCH_TIME", "false")
     monkeypatch.setenv("CONTROLLED_FALLBACK_TIER_B_MIN_ODDS_SOURCES", "2")
     monkeypatch.setenv("CONTROLLED_FALLBACK_TIER_B_MIN_CONTEXT_SOURCES", "2")
@@ -220,7 +220,7 @@ def test_b_tier_contract_uses_single_odds_source_but_two_contexts(monkeypatch):
     metrics = pcf.candidate_metrics(candidate)
     reasons = pcf.tier_reasons("B", candidate, metrics)
 
-    assert not [reason for reason in reasons if "odds_sources_below_min" in reason]
+    assert "tier_b_odds_sources_below_min:1/2" in reasons
     assert "tier_b_confirmation_sources_below_min:1/2" in reasons
 
 
@@ -242,10 +242,11 @@ def test_b_tier_default_requires_two_contexts(monkeypatch):
     assert "tier_b_confirmation_sources_below_min:1/2" in reasons
 
 
-def test_safety_patch_applies_two_plus_global_flag_only_to_a_tier(monkeypatch):
+def test_safety_patch_enforces_two_plus_in_both_tiers(monkeypatch):
     monkeypatch.setenv("HARIZON_REQUIRE_2PLUS_LINES_CONTEXTS_FOR_TELEGRAM", "true")
     monkeypatch.setenv("CONTROLLED_FALLBACK_REQUIRE_2PLUS_LINES_CONTEXTS", "true")
     base = SimpleNamespace(tier_reasons=lambda tier, candidate, metrics: [])
+    monkeypatch.setattr(safety, "_write_report", lambda payload: None)
     safety.install(base)
     metrics = {
         "odds_sources_count": 1,
@@ -258,12 +259,14 @@ def test_safety_patch_applies_two_plus_global_flag_only_to_a_tier(monkeypatch):
 
     assert "tier_a_two_plus_odds_sources_required:1/2" in a_reasons
     assert "tier_a_two_plus_context_sources_required:1/2" in a_reasons
-    assert not [reason for reason in b_reasons if "two_plus_odds_sources_required" in reason]
-    assert not [reason for reason in b_reasons if "two_plus_context_sources_required" in reason]
+    assert "tier_b_two_plus_odds_sources_required:1/2" in b_reasons
+    assert "tier_b_two_plus_context_sources_required:1/2" in b_reasons
 
 
 def test_safety_patch_blocks_market_implied_xg_without_hard_direction(monkeypatch):
+    monkeypatch.setenv("CONTROLLED_FALLBACK_ALLOW_MARKET_IMPLIED_XG_FOR_B_TIER", "true")
     base = SimpleNamespace(tier_reasons=lambda tier, candidate, metrics: [])
+    monkeypatch.setattr(safety, "_write_report", lambda payload: None)
     safety.install(base)
     candidate = {
         "diagnostics": {
@@ -303,8 +306,22 @@ def test_b_tier_bookmaker_quorum_accepts_one_api_two_books(monkeypatch):
     candidate = _candidate()
     candidate["books_count"] = 2
     candidate["raw_bucket_offers"] = [
-        {"source": "odds_api_io", "bookmaker": "Bet365", "family": "totals", "selection": "Under", "point": 2.5, "price": 2.18},
-        {"source": "odds_api_io", "bookmaker": "Unibet", "family": "totals", "selection": "Under", "point": 2.5, "price": 2.22},
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Bet365",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 2.18,
+        },
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Unibet",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 2.22,
+        },
     ]
     candidate["odds"] = 2.20
 
@@ -314,6 +331,7 @@ def test_b_tier_bookmaker_quorum_accepts_one_api_two_books(monkeypatch):
     assert metrics["odds_sources_count"] == 1
     assert metrics["books_count"] == 2
     assert not [reason for reason in reasons if "bookmaker_quorum" in reason]
+    assert "tier_b_odds_sources_below_min:1/2" in reasons
 
 
 def test_b_tier_bookmaker_quorum_rejects_price_outlier(monkeypatch):
@@ -322,8 +340,22 @@ def test_b_tier_bookmaker_quorum_rejects_price_outlier(monkeypatch):
     candidate = _candidate()
     candidate["books_count"] = 2
     candidate["raw_bucket_offers"] = [
-        {"source": "odds_api_io", "bookmaker": "Bet365", "family": "totals", "selection": "Under", "point": 2.5, "price": 1.80},
-        {"source": "odds_api_io", "bookmaker": "Unibet", "family": "totals", "selection": "Under", "point": 2.5, "price": 1.82},
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Bet365",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 1.80,
+        },
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Unibet",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 1.82,
+        },
     ]
     candidate["odds"] = 2.20
 
@@ -339,10 +371,38 @@ def test_b_tier_bookmaker_quorum_uses_same_side_same_line_only(monkeypatch):
     candidate = _candidate()
     candidate["books_count"] = 2
     candidate["raw_bucket_offers"] = [
-        {"source": "odds_api_io", "bookmaker": "Bet365", "family": "totals", "selection": "Over", "point": 2.5, "price": 2.20},
-        {"source": "odds_api_io", "bookmaker": "Unibet", "family": "totals", "selection": "Over", "point": 2.5, "price": 2.18},
-        {"source": "odds_api_io", "bookmaker": "Bet365", "family": "totals", "selection": "Under", "point": 2.5, "price": 1.42},
-        {"source": "odds_api_io", "bookmaker": "Unibet", "family": "totals", "selection": "Under", "point": 2.5, "price": 1.44},
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Bet365",
+            "family": "totals",
+            "selection": "Over",
+            "point": 2.5,
+            "price": 2.20,
+        },
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Unibet",
+            "family": "totals",
+            "selection": "Over",
+            "point": 2.5,
+            "price": 2.18,
+        },
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Bet365",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 1.42,
+        },
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Unibet",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 1.44,
+        },
     ]
     candidate["odds"] = 2.20
 
@@ -389,3 +449,54 @@ def test_telegram_text_blocks_single_source_non_core_stack():
     reasons = safety._text_reasons(text)
 
     assert "telegram_single_source_non_core_blocked" in reasons
+
+
+def test_b_quorum_never_invents_selected_quote_or_counts_other_markets(monkeypatch):
+    monkeypatch.setenv("CONTROLLED_FALLBACK_TIER_B_BOOKMAKER_QUORUM_PRICE_GUARD", "false")
+    candidate = _candidate()
+    candidate["raw_bucket_offers"] = [
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Bet365",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 2.18,
+        },
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Unibet",
+            "family": "totals",
+            "selection": "Over",
+            "point": 2.5,
+            "price": 2.22,
+        },
+        {
+            "source": "odds_api_io",
+            "bookmaker": "1xbet",
+            "family": "totals",
+            "selection": "Under",
+            "point": 3.5,
+            "price": 2.22,
+        },
+        {
+            "source": "odds_api_io",
+            "bookmaker": "William Hill",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 2.22,
+            "period": "first half",
+        },
+        {
+            "source": "weather",
+            "bookmaker": "Betano",
+            "family": "totals",
+            "selection": "Under",
+            "point": 2.5,
+            "price": 2.22,
+        },
+    ]
+    metrics = pcf.candidate_metrics(candidate)
+    assert "tier_b_bookmaker_quorum_prices_missing:1/2" in pcf.tier_reasons("B", candidate, metrics)
+    assert metrics["tier_b_bookmaker_quorum"]["priced_books_count"] == 1

@@ -520,48 +520,6 @@ def _xg_pair_is_valid(expected_home: Any, expected_away: Any) -> tuple[bool, str
     return True, "ok", home, away
 
 
-def _nested_xg_value(candidate: dict[str, Any], side: str) -> Any:
-    """Find xG values even when enrichers stored them in nested context blobs.
-
-    Reports showed B-tier-covered totals candidates blocked by
-    `missing_total_xg_sanity` even though provider context existed.  Keep the
-    guard strict, but search common nested locations before declaring xG absent.
-    """
-    side = "home" if str(side).lower().startswith("h") else "away"
-    direct_keys = (
-        f"expected_{side}",
-        f"{side}_expected",
-        f"xg_{side}",
-        f"{side}_xg",
-        f"expected_goals_{side}",
-        f"{side}_expected_goals",
-    )
-    containers: list[Any] = [candidate]
-    for key in ("context", "source_summary", "diagnostics", "analysis", "metadata", "features", "provider_context"):
-        value = candidate.get(key) if isinstance(candidate, dict) else None
-        if isinstance(value, dict):
-            containers.append(value)
-    for container in list(containers):
-        if not isinstance(container, dict):
-            continue
-        for nested_key in ("xg", "expected_goals", "team_xg", "model_xg", "sstats", "bzzoiro", "form"):
-            value = container.get(nested_key)
-            if isinstance(value, dict):
-                containers.append(value)
-    for container in containers:
-        if not isinstance(container, dict):
-            continue
-        for key in direct_keys:
-            value = container.get(key)
-            if value not in (None, ""):
-                return value
-        # Common {home: ..., away: ...} nested shape.
-        value = container.get(side)
-        if value not in (None, "") and not isinstance(value, dict):
-            return value
-    return None
-
-
 def xg_sanity_metrics(candidate: dict[str, Any], adjusted_probability: float) -> dict[str, Any]:
     if not env_bool("CONTROLLED_FALLBACK_XG_SANITY_ENABLED", True):
         return {"enabled": False}
@@ -580,9 +538,6 @@ def xg_sanity_metrics(candidate: dict[str, Any], adjusted_probability: float) ->
 
     expected_home = candidate.get("expected_home")
     expected_away = candidate.get("expected_away")
-    if expected_home in (None, "") or expected_away in (None, ""):
-        expected_home = _nested_xg_value(candidate, "home")
-        expected_away = _nested_xg_value(candidate, "away")
     valid_xg, xg_reason, expected_home_f, expected_away_f = _xg_pair_is_valid(expected_home, expected_away)
     if not valid_xg:
         return {
@@ -1070,62 +1025,71 @@ def candidate_metrics(candidate: dict[str, Any]) -> dict[str, Any]:
 
 def _bookmaker_quorum_price_guard(candidate: dict[str, Any], metrics: dict[str, Any]) -> list[str]:
     """Price-integrity helper for strict B-tier bookmaker contract."""
-    if not env_bool("CONTROLLED_FALLBACK_TIER_B_BOOKMAKER_QUORUM_PRICE_GUARD", True):
-        return []
-    min_books = max(2, env_int("CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS", 2))
-    books_count = int(metrics.get("books_count") or 0)
-    if books_count < min_books:
-        return [f"tier_b_bookmaker_quorum_books_below_min:{books_count}/{min_books}"]
+    from app.services.market_period import is_full_match_market
+    from app.utils import normalize_bookmaker_name
 
+    min_books = max(2, env_int("CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS", 2))
+    books_count = as_int(metrics.get("books_count"), 0)
     rows = candidate.get("raw_bucket_offers")
-    if not isinstance(rows, list) or not rows:
-        source_summary = candidate.get("source_summary") if isinstance(candidate.get("source_summary"), dict) else {}
-        rows = (
-            source_summary.get("raw_bucket_offers")
-            or source_summary.get("bucket_offers")
-            or source_summary.get("offers")
-        )
+    # Only the candidate's actual bucket is admissible. A summary's selected
+    # price or named books are not independent price observations.
     if not isinstance(rows, list):
         rows = []
-
-    prices_by_book: dict[str, float] = {}
-    selected_price = as_float(metrics.get("odds") or candidate.get("odds"), 0.0)
-    selected_book = (selected_bookmaker(candidate) or "selected_bookmaker").strip().lower() or "selected_bookmaker"
-    if selected_price > 1.0:
-        prices_by_book[selected_book] = selected_price
-
+    family = family_norm(candidate)
+    side = canonical_selection_key(candidate)
+    point = _float_or_none(candidate.get("point"))
+    declared_team_side = str(candidate.get("team_side") or "").lower()
+    fixture_key = str(candidate.get("match_key") or candidate.get("canonical_match_id") or "")
+    quotes: dict[str, set[float]] = {}
     for row in rows:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or not is_full_match_market(row):
             continue
-        price = as_float(row.get("price") or row.get("odds") or row.get("decimal_odds"), 0.0)
-        if price <= 1.0:
+        if not family or family_norm(row) != family or not side or canonical_selection_key(row) != side:
             continue
-        book = str(row.get("bookmaker") or row.get("book") or row.get("sportsbook") or "").strip().lower()
-        if not book:
+        if _float_or_none(row.get("point")) != point:
             continue
-        current = prices_by_book.get(book)
-        selected = float(metrics.get("odds") or 0.0)
-        if current is None or abs(price - selected) < abs(current - selected):
-            prices_by_book[book] = price
-
+        if family == "teamtotals" and (
+            not declared_team_side or str(row.get("team_side") or "").lower() != declared_team_side
+        ):
+            continue
+        row_match = str(row.get("match_key") or row.get("canonical_match_id") or "")
+        if row_match and row_match != fixture_key:
+            continue
+        book = normalize_bookmaker_name(str(row.get("bookmaker") or row.get("book") or row.get("sportsbook") or ""))
+        source = str(row.get("source") or row.get("provider") or "").strip().lower()
+        if source not in {"odds_api_io", "odds_api_io_account1", "odds_api_io_account2", "sstats_pari", "bzzoiro"}:
+            continue
+        if not book or book in {
+            "unknown",
+            "none",
+            "selectedbookmaker",
+            "bzzoiro",
+            "sstats",
+            "oddsapiio",
+            "aggregate",
+            "consensus",
+        }:
+            continue
+        price = _float_or_none(row.get("price") or row.get("odds") or row.get("decimal_odds"))
+        if price is None or not math.isfinite(price) or price <= 1.0:
+            continue
+        quotes.setdefault(book, set()).add(price)
+    # Conflicting observations for a single book are ambiguous, not an
+    # opportunity to cherry-pick the quote closest to the selected price.
+    prices_by_book = {book: next(iter(prices)) for book, prices in quotes.items() if len(prices) == 1}
     metrics["tier_b_bookmaker_quorum"] = {
         "enabled": True,
         "books_count": books_count,
-        "odds_sources_count": int(metrics.get("odds_sources_count") or 0),
+        "odds_sources_count": as_int(metrics.get("odds_sources_count"), 0),
         "priced_books_count": len(prices_by_book),
-        "mode": "single_book_contract" if min_books <= 1 else "bookmaker_quorum",
+        "same_market_side_line_only": True,
+        "ambiguous_books": sorted(book for book, prices in quotes.items() if len(prices) > 1),
+        "mode": "bookmaker_quorum",
     }
+    if books_count < min_books:
+        return [f"tier_b_bookmaker_quorum_books_below_min:{books_count}/{min_books}"]
     if len(prices_by_book) < min_books:
         return [f"tier_b_bookmaker_quorum_prices_missing:{len(prices_by_book)}/{min_books}"]
-    if min_books <= 1:
-        metrics["tier_b_bookmaker_quorum"].update(
-            {
-                "single_book_b_tier_contract": True,
-                "selected_price": round(selected_price, 4),
-                "max_deviation_pct": None,
-            }
-        )
-        return []
 
     prices = sorted(prices_by_book.values())
     mid = len(prices) // 2
@@ -1173,6 +1137,11 @@ def hard_reject_reasons(candidate: dict[str, Any], metrics: dict[str, Any], sent
     fam = family_norm(candidate)
     if fam not in env_set("CONTROLLED_FALLBACK_ALLOWED_FAMILIES", "totals,dnb,teamtotals,btts"):
         reasons.append(f"family_not_allowed:{fam}")
+    if fam in {"totals", "teamtotals"}:
+        from app.services.telegram_market_display import is_quarter_total_point
+
+        if is_quarter_total_point(candidate.get("point")):
+            reasons.append("market_point:quarter_totals_not_allowed")
     reasons.extend(kickoff_window_reasons(candidate))
     dup = duplicate_reason(candidate, sent_index)
     if dup:
@@ -1201,6 +1170,8 @@ def hard_reject_reasons(candidate: dict[str, Any], metrics: dict[str, Any], sent
         "invalid_negative_xg",
     }:
         reasons.append(str(xg.get("reason")))
+    if fam in {"totals", "teamtotals"} and not bool(xg.get("enabled")):
+        reasons.append("missing_total_xg_sanity")
     if bool(xg.get("enabled")):
         if not bool(xg.get("xg_direction_ok", True)):
             reasons.append("xg_direction_conflict")
@@ -1234,7 +1205,7 @@ def tier_reasons(tier: str, candidate: dict[str, Any], metrics: dict[str, Any]) 
     allowed_families = env_set(prefix + "ALLOWED_FAMILIES", "")
     if allowed_families and fam not in allowed_families:
         reasons.append(f"tier_{tier.lower()}_family_not_allowed:{fam}")
-    min_books_for_tier = env_int(prefix + "MIN_BOOKS", 2)
+    min_books_for_tier = max(2, env_int(prefix + "MIN_BOOKS", 2))
     if metrics["books_count"] < min_books_for_tier:
         reasons.append(f"tier_{tier.lower()}_books_below_min")
     if metrics["confidence"] < env_float(prefix + "MIN_CONFIDENCE", 60.0):
@@ -1269,27 +1240,28 @@ def tier_reasons(tier: str, candidate: dict[str, Any], metrics: dict[str, Any]) 
     # Strict contract: both A and B require 2 independent odds sources, 2 books
     # or price confirmations, and 2 context confirmations.
     if tier == "A":
-        if env_bool("CONTROLLED_FALLBACK_TIER_A_REQUIRE_2_ODDS_SOURCES", True):
-            min_odds_sources = env_int("CONTROLLED_FALLBACK_TIER_A_MIN_ODDS_SOURCES", 2)
-            if int(metrics.get("odds_sources_count") or 0) < min_odds_sources:
-                reasons.append(
-                    f"tier_a_odds_sources_below_min:{int(metrics.get('odds_sources_count') or 0)}/{min_odds_sources}"
-                )
-        min_confirmations = env_int(
-            "CONTROLLED_FALLBACK_TIER_A_MIN_CONFIRMATION_SOURCES",
-            env_int("CONTROLLED_FALLBACK_TIER_A_MIN_CONTEXT_SOURCES", 2),
+        min_odds_sources = max(2, env_int("CONTROLLED_FALLBACK_TIER_A_MIN_ODDS_SOURCES", 2))
+        if as_int(metrics.get("odds_sources_count"), 0) < min_odds_sources:
+            reasons.append(
+                f"tier_a_odds_sources_below_min:{as_int(metrics.get('odds_sources_count'), 0)}/{min_odds_sources}"
+            )
+        min_confirmations = max(
+            2,
+            env_int(
+                "CONTROLLED_FALLBACK_TIER_A_MIN_CONFIRMATION_SOURCES",
+                env_int("CONTROLLED_FALLBACK_TIER_A_MIN_CONTEXT_SOURCES", 2),
+            ),
         )
         if int(metrics.get("confirmation_sources_count") or 0) < min_confirmations:
             reasons.append(
                 f"tier_a_confirmation_sources_below_min:{int(metrics.get('confirmation_sources_count') or 0)}/{min_confirmations}"
             )
     elif tier == "B":
-        if env_bool("CONTROLLED_FALLBACK_TIER_B_REQUIRE_ODDS_SOURCES", True):
-            min_odds_sources = max(2, env_int("CONTROLLED_FALLBACK_TIER_B_MIN_ODDS_SOURCES", 2))
-            if int(metrics.get("odds_sources_count") or 0) < min_odds_sources:
-                reasons.append(
-                    f"tier_b_odds_sources_below_min:{int(metrics.get('odds_sources_count') or 0)}/{min_odds_sources}"
-                )
+        min_odds_sources = max(2, env_int("CONTROLLED_FALLBACK_TIER_B_MIN_ODDS_SOURCES", 2))
+        if as_int(metrics.get("odds_sources_count"), 0) < min_odds_sources:
+            reasons.append(
+                f"tier_b_odds_sources_below_min:{as_int(metrics.get('odds_sources_count'), 0)}/{min_odds_sources}"
+            )
         min_books = max(
             2, env_int("CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS", env_int("CONTROLLED_FALLBACK_TIER_B_MIN_BOOKMAKERS", 2))
         )
@@ -1372,12 +1344,10 @@ def final_publish_guard_reasons(candidate: dict[str, Any], metrics: dict[str, An
     fam = family_norm(candidate)
     tier_name = tier.replace("уровень ", "").strip().upper()
 
-    if tier_name == "B":
-        require_two_books = env_bool("CONTROLLED_FALLBACK_TIER_B_REQUIRE_2_BOOKS_FOR_TELEGRAM", False)
-    else:
-        require_two_books = env_bool("CONTROLLED_FALLBACK_REQUIRE_2_BOOKS_FOR_TELEGRAM", True)
-    if require_two_books and int(metrics.get("books_count") or 0) < 2:
+    if as_int(metrics.get("books_count"), 0) < 2:
         reasons.append("telegram_publish_books_guard")
+    if as_int(metrics.get("odds_sources_count"), 0) < 2:
+        reasons.append("telegram_publish_odds_sources_guard")
 
     if (env_bool("CONTROLLED_FALLBACK_REJECT_PROXY_SINGLE_BOOK", tier_name != "B")) and (
         int(metrics.get("books_count") or 0) < 2 and str(metrics.get("quality_score_source") or "") == "proxy"
@@ -1392,23 +1362,18 @@ def final_publish_guard_reasons(candidate: dict[str, Any], metrics: dict[str, An
     ):
         reasons.append("proxy_without_market_confirmation")
 
-    if tier_name == "B":
-        require_independent_sources = env_bool("CONTROLLED_FALLBACK_TIER_B_REQUIRE_INDEPENDENT_SOURCES", False)
-        min_sources_default = 1
-    else:
-        require_independent_sources = env_bool("CONTROLLED_FALLBACK_REQUIRE_INDEPENDENT_SOURCES", True)
-        min_sources_default = 2
-    if require_independent_sources:
-        min_sources = env_int("CONTROLLED_FALLBACK_MIN_CONFIRMATION_SOURCES", min_sources_default)
-        confirmation_count = int(metrics.get("confirmation_sources_count", metrics.get("sources_count") or 0) or 0)
-        if confirmation_count < min_sources:
-            reasons.append(f"controlled_fallback_confirmation_sources_below_min:{confirmation_count}/{min_sources}")
+    min_sources = max(2, env_int("CONTROLLED_FALLBACK_MIN_CONFIRMATION_SOURCES", 2))
+    confirmation_count = as_int(metrics.get("confirmation_sources_count"), 0)
+    if confirmation_count < min_sources:
+        reasons.append(f"controlled_fallback_confirmation_sources_below_min:{confirmation_count}/{min_sources}")
 
     if env_bool("CONTROLLED_FALLBACK_REQUIRE_STRICT_TRUTH_FOR_TELEGRAM", False):
         truth = load_day_inventory_truth_row(candidate)
-        min_odds = env_int("PUBLISH_MIN_ODDS_SOURCES", env_int("CONTROLLED_FALLBACK_MIN_ODDS_SOURCES", 2))
-        min_context = env_int("PUBLISH_MIN_CONTEXT_SOURCES", env_int("CONTROLLED_FALLBACK_MIN_CONTEXT_SOURCES", 2))
-        min_price = env_int("PUBLISH_MIN_BOOKS", env_int("CONTROLLED_FALLBACK_MIN_BOOKS", 2))
+        min_odds = max(2, env_int("PUBLISH_MIN_ODDS_SOURCES", env_int("CONTROLLED_FALLBACK_MIN_ODDS_SOURCES", 2)))
+        min_context = max(
+            2, env_int("PUBLISH_MIN_CONTEXT_SOURCES", env_int("CONTROLLED_FALLBACK_MIN_CONTEXT_SOURCES", 2))
+        )
+        min_price = max(2, env_int("PUBLISH_MIN_BOOKS", env_int("CONTROLLED_FALLBACK_MIN_BOOKS", 2)))
         if truth is None:
             reasons.append("strict_truth_missing_row")
         else:
@@ -1434,30 +1399,31 @@ def final_publish_guard_reasons(candidate: dict[str, Any], metrics: dict[str, An
             if text and text not in allowed_quality:
                 reasons.append(f"telegram_quality_stop_not_allowed:{text}")
 
-    # If all prices come from one provider, proxy signals need stronger numeric confirmation.
-    # This avoids "looks good but only one data pipeline" publications while still allowing
-    # strong 2-book signals when there is clear EV, edge and confidence.
-    if (env_bool("CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_STRICT", True)) and (
-        str(metrics.get("quality_score_source") or "") == "proxy"
-        and int(metrics.get("confirmation_sources_count", metrics.get("sources_count") or 0) or 0) < 2
-    ):
-        if float(metrics.get("canonical_edge_pp") or 0.0) < env_float(
-            "CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_MIN_EDGE_PP", 3.0
-        ):
+    # Report the actual evaluated thresholds, even when the candidate is
+    # rejected earlier. Never let a proxy override the independent source floor.
+    proxy_thresholds = {
+        "enabled": True,
+        "applies": str(metrics.get("quality_score_source") or "") == "proxy"
+        and (as_int(metrics.get("odds_sources_count"), 0) < 2 or confirmation_count < 2),
+        "min_edge_pp": env_float("CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_MIN_EDGE_PP", 3.0),
+        "min_ev_pct": env_float("CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_MIN_EV_PCT", 7.0),
+        "min_confidence": env_float("CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_MIN_CONFIDENCE", 68.0),
+    }
+    metrics["proxy_single_source_thresholds"] = proxy_thresholds
+    if proxy_thresholds["applies"]:
+        if as_float(metrics.get("canonical_edge_pp"), 0.0) < proxy_thresholds["min_edge_pp"]:
             reasons.append("proxy_single_source_edge_below_min")
-        if float(metrics.get("canonical_ev_pct") or 0.0) < env_float(
-            "CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_MIN_EV_PCT", 7.0
-        ):
+        if as_float(metrics.get("canonical_ev_pct"), 0.0) < proxy_thresholds["min_ev_pct"]:
             reasons.append("proxy_single_source_ev_below_min")
-        if float(metrics.get("confidence") or 0.0) < env_float(
-            "CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_MIN_CONFIDENCE", 68.0
-        ):
+        if as_float(metrics.get("confidence"), 0.0) < proxy_thresholds["min_confidence"]:
             reasons.append("proxy_single_source_confidence_below_min")
 
     if fam in {"totals", "teamtotals"} and env_bool("CONTROLLED_FALLBACK_REQUIRE_TOTALS_SANITY_FOR_TELEGRAM", True):
         xg = metrics.get("xg_sanity") or {}
         if not bool(xg.get("enabled")):
             reasons.append("missing_total_xg_sanity")
+        elif xg.get("xg_direction_evaluated") is False:
+            reasons.append("market_derived_xg_not_independent")
         elif not bool(xg.get("xg_direction_ok", True)):
             reasons.append("xg_direction_conflict")
 
@@ -1867,6 +1833,13 @@ def fallback_delivery_allowed() -> bool:
 def send_telegram(text: str) -> tuple[bool, str]:
     if not fallback_delivery_allowed():
         return False, "dry_run_or_delivery_disabled"
+    from scripts.controlled_fallback_prepublish_guard import _should_block_send, legacy_no_pick_delivery_allowed
+
+    blocked, reason, _ = _should_block_send(text, {})
+    if blocked:
+        return False, reason
+    if not legacy_no_pick_delivery_allowed():
+        return False, "diagnostic_delivery_not_enabled"
     token = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:

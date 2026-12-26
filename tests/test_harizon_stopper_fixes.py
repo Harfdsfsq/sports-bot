@@ -15,7 +15,7 @@ def _load_module(path: Path, name: str):
     return module
 
 
-def test_controlled_fallback_b_tier_allows_single_bookmaker_contract(monkeypatch):
+def test_controlled_fallback_b_tier_rejects_legacy_single_bookmaker_contract(monkeypatch):
     mod = _load_module(Path("scripts/publish_controlled_fallback.py"), "publish_controlled_fallback_test")
     monkeypatch.setenv("CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS", "1")
     monkeypatch.setenv("CONTROLLED_FALLBACK_TIER_B_MIN_CONTEXT_SOURCES", "2")
@@ -50,10 +50,12 @@ def test_controlled_fallback_b_tier_allows_single_bookmaker_contract(monkeypatch
     }
 
     tier_reasons = mod.tier_reasons("B", candidate, dict(metrics))
-    assert not any("books_below" in reason or "odds_sources_below" in reason for reason in tier_reasons)
+    assert "tier_b_books_below_min" in tier_reasons
+    assert "tier_b_odds_sources_below_min:0/2" in tier_reasons
 
     final_reasons = mod.final_publish_guard_reasons(candidate, dict(metrics), "B")
-    assert "telegram_publish_books_guard" not in final_reasons
+    assert "telegram_publish_books_guard" in final_reasons
+    assert "telegram_publish_odds_sources_guard" in final_reasons
     assert not any(reason.startswith("controlled_fallback_confirmation_sources_below_min") for reason in final_reasons)
 
 
@@ -90,11 +92,20 @@ def test_line_movement_key_is_stable_for_russian_english_totals(monkeypatch, tmp
 
 
 def _fixture_payload(day, count):
-    return {"date_local": day, "matches": [
-        {"canonical_match_id": f"fixture-{i}", "home_team": f"Home {i}", "away_team": f"Away {i}",
-         "kickoff_utc": f"{day}T14:00:00+00:00", "source_ids": {"sstats": str(i + 1)}}
-        for i in range(count)
-    ], "counts": {"matches_total": count}}
+    return {
+        "date_local": day,
+        "matches": [
+            {
+                "canonical_match_id": f"fixture-{i}",
+                "home_team": f"Home {i}",
+                "away_team": f"Away {i}",
+                "kickoff_utc": f"{day}T14:00:00+00:00",
+                "source_ids": {"sstats": str(i + 1)},
+            }
+            for i in range(count)
+        ],
+        "counts": {"matches_total": count},
+    }
 
 
 def _inventory_guard(monkeypatch, tmp_path):
@@ -146,6 +157,8 @@ def test_day_inventory_guard_rejects_wrong_day_and_duplicates(monkeypatch, tmp_p
 
 def test_day_inventory_guard_never_promotes_identity_only_inventory(monkeypatch, tmp_path):
     mod, day_dir = _inventory_guard(monkeypatch, tmp_path)
-    (day_dir / "current.json").write_text(json.dumps({"date_local": "2026-06-10", "matches": [{"id": i} for i in range(300)]}))
+    (day_dir / "current.json").write_text(
+        json.dumps({"date_local": "2026-06-10", "matches": [{"id": i} for i in range(300)]})
+    )
     assert mod.snapshot()["status"] == "no_inventory_found"
     assert not mod.SNAPSHOT_PATH.exists()
