@@ -202,7 +202,7 @@ def build_payload() -> dict[str, Any]:
         # A retired normalizer can overwrite the strict intersection and readiness.
         truth_counts = {
             key: value for key, value in truth_counts.items()
-            if key not in {"matches_ready_for_publish", "matches_ready_for_publish_strict", "matches_strict_ready_already_published"}
+            if key not in {"matches_ready_for_publish", "matches_strict_coverage_intersection", "matches_ready_for_publish_strict", "matches_strict_ready_already_published"}
         }
     if truth_counts:
         sources = day_summary.get("sources") if isinstance(day_summary.get("sources"), dict) else {}
@@ -380,7 +380,7 @@ def render(payload: dict[str, Any]) -> str:
     context2 = _count(truth_counts.get("matches_with_2plus_context_sources"), inv_total)
     ready_model = _count(truth_counts.get("matches_ready_for_model"), inv_total)
     # Legacy ready_for_publish is a coverage intersection, not final readiness.
-    joint = _count(truth_counts.get("matches_ready_for_publish"), inv_total)
+    joint = _count(truth_counts.get("matches_strict_coverage_intersection", truth_counts.get("matches_ready_for_publish")), inv_total)
     if context2 is not None and with_context is not None and context2 > with_context:
         context2 = None
     if odds_sources2 is not None and with_odds is not None and odds_sources2 > with_odds:

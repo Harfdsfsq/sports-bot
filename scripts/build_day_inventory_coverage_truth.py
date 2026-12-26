@@ -13,12 +13,14 @@ import csv
 import json
 import os
 import re
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.services.publication_thresholds import publish_min_context_sources, publish_min_odds_sources
+from app.utils import normalize_bookmaker_name
 
 ROOT = Path(".").resolve()
 DAY_INV_DIR = ROOT / ".data" / "day_inventory"
@@ -27,19 +29,18 @@ OUT_JSON = EXPORT_DIR / "latest-day-inventory-coverage-truth.json"
 OUT_CSV = EXPORT_DIR / "latest-day-inventory-coverage-truth.csv"
 SUMMARY_PATH = EXPORT_DIR / "latest-day-inventory-summary.json"
 
-LIVE_ODDS_SOURCES = {"odds_api_io", "bzzoiro", "sportlogic"}
+LIVE_ODDS_SOURCES = {"odds_api_io", "bzzoiro", "sstats_pari"}
 CONTEXT_ONLY = {
     "sstats",
     "bzzoiro",
-    "sportlogic",
     "clubelo",
     "football_data",
     "thesportsdb",
     "openfootball",
     "openligadb",
     "espn",
-    "weatherapi",
-    "open_meteo",
+    "api_football",
+    "highlightly",
 }
 
 
@@ -89,6 +90,10 @@ def norm(value: Any) -> str:
         "sport_logic": "sportlogic",
         "sportlogic_io": "sportlogic",
         "sstats_form": "sstats",
+        "sstats_team_form": "sstats",
+        "sstats_direct": "sstats",
+        "bzzoiro_native": "bzzoiro",
+        "bzzoiro_v2_context": "bzzoiro",
         "sstats_net": "sstats",
         "football_data_org": "football_data",
         "sportsdb": "thesportsdb",
@@ -150,34 +155,75 @@ def context_sources(row: dict[str, Any], extra_sources: list[str] | None = None)
         + list_from_any(md.get("context_sources"))
         + list_from_any(md.get("context_confirmations"))
     )
-    cleaned = []
-    for item in sources:
-        if item.startswith("provider_"):
-            item = item.removeprefix("provider_")
-        if item in {
-            "ensemble",
-            "market",
-            "market_signal",
-            "line_history",
-            "odds_api_io",
-            "xg_model_context",
-            "form_context",
-        }:
-            continue
-        if re.match(r"^context_(source|confirmation)_\d+$", item):
-            continue
-        cleaned.append(item)
-    return sorted(set(cleaned))
+    cleaned = [norm(item.removeprefix("provider_")) for item in sources]
+    return sorted({item for item in cleaned if item in CONTEXT_ONLY})
 
 
 def price_confirmations(row: dict[str, Any]) -> int:
-    return max(
-        count_from_metadata(
-            row, "price_confirmation_sources_count", "price_sources_count", "books_count", "latest_books_max"
-        ),
-        len(list_from_any(row.get("price_confirmations"))),
-        len(list_from_any(row.get("books"))),
-    )
+    # Provider counts and multiple prices from the same bookmaker are not
+    # multiple bookmakers. This is only named inventory depth, not same-line
+    # or live quote verification.
+    names = {
+        normalize_bookmaker_name(name)
+        for name in list_from_any(row.get("books"))
+        if name.strip().lower() not in {"unknown", "none", "null", "market", "model", "sportlogic", "bzzoiro", "odds_api_io", "sstats"}
+    }
+    return len(names - {""})
+
+
+def _aware_dt(value: Any) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt.astimezone(UTC) if dt.tzinfo is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _provider_ids(row: dict[str, Any]) -> set[tuple[str, str]]:
+    md = metadata(row)
+    ids = row.get("source_ids") or md.get("provider_source_ids") or md.get("source_ids")
+    if not isinstance(ids, dict):
+        ids = {str(row.get("source") or ""): row.get("source_event_id")}
+    return {
+        (norm(provider), str(value).strip())
+        for provider, value in ids.items()
+        if norm(provider) in LIVE_ODDS_SOURCES | CONTEXT_ONLY
+        and isinstance(value, (int, str)) and not isinstance(value, bool) and str(value).strip()
+    }
+
+
+def valid_inventory_rows(inv: Any, date: str) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rejected: Counter[str] = Counter()
+    if not isinstance(inv, dict) or inv.get("date_local") != date or not isinstance(inv.get("matches"), list):
+        return [], {"inventory_date_or_shape_invalid": 1}
+    candidates = []
+    identities: Counter[tuple[Any, ...]] = Counter()
+    for row in inv["matches"]:
+        if not isinstance(row, dict):
+            rejected["invalid_row"] += 1
+            continue
+        key = str(row.get("canonical_match_id") or row.get("match_key") or "").strip()
+        home = " ".join(str(row.get("home_team") or row.get("home") or "").casefold().split())
+        away = " ".join(str(row.get("away_team") or row.get("away") or "").casefold().split())
+        kickoff = _aware_dt(row.get("kickoff_utc") or row.get("commence_time"))
+        ids = _provider_ids(row)
+        if not key or not home or not away or home == away or not ids:
+            rejected["missing_identity"] += 1
+            continue
+        if kickoff is None or kickoff.astimezone(app_tz()).date().isoformat() != date:
+            rejected["wrong_date_or_time"] += 1
+            continue
+        tokens: set[tuple[Any, ...]] = {("key", key), ("fixture", tuple(sorted((home, away))), kickoff.isoformat())}
+        tokens.update(("provider", provider, value) for provider, value in ids)
+        identities.update(tokens)
+        candidates.append((row, tokens))
+    kept = []
+    for row, tokens in candidates:
+        if any(identities[token] > 1 for token in tokens):
+            rejected["duplicate_or_conflicting_identity"] += 1
+        else:
+            kept.append(row)
+    return kept, dict(rejected)
 
 
 def row_truth(
@@ -186,15 +232,14 @@ def row_truth(
     min_context: int,
     context_source_index: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
-    cov = coverage(row)
     osrc = odds_sources(row)
     match_key = str(row.get("match_key") or row.get("canonical_match_id") or "")
     extra_context = list((context_source_index or {}).get(match_key) or [])
     csrc = context_sources(row, extra_context)
     pc = price_confirmations(row)
     cc = len(csrc)
-    has_odds = bool(cov.get("odds")) or pc > 0
-    has_context = bool(cov.get("context")) or cc > 0
+    has_odds = bool(osrc)
+    has_context = bool(csrc)
     missing: list[str] = []
     if pc < min_odds:
         missing.append("price_confirmations")
@@ -202,8 +247,7 @@ def row_truth(
         missing.append("independent_odds_sources")
     if cc < min_context:
         missing.append("context_sources")
-    ready_publish = has_odds and has_context and pc >= min_odds and len(osrc) >= min_odds and cc >= min_context
-    strict_ready = ready_publish
+    strict_ready = has_odds and has_context and pc >= min_odds and len(osrc) >= min_odds and cc >= min_context
     return {
         "match_key": match_key,
         "kickoff_utc": row.get("kickoff_utc") or row.get("commence_time") or row.get("kickoff_local") or "",
@@ -213,13 +257,14 @@ def row_truth(
         "odds_sources": osrc,
         "odds_sources_count": len(osrc),
         "price_confirmations": pc,
-        "books_count": max(count_from_metadata(row, "books_count"), len(list_from_any(row.get("books")))),
+        "books_count": pc,
         "context_sources": csrc,
         "context_sources_count": cc,
         "has_odds": has_odds,
         "has_context": has_context,
-        "ready_for_model": bool(cov.get("ready_for_model")) or (has_odds and has_context),
-        "ready_for_publish": ready_publish,
+        "ready_for_model": has_odds and has_context,
+        "strict_coverage_intersection": strict_ready,
+        "ready_for_publish": False,  # no current exact-market/quality validation in this legacy report
         "tier_a_coverage_ready": strict_ready,
         "tier_b_coverage_ready": strict_ready,
         "tier_b_bookmaker_quorum_ready": strict_ready,
@@ -249,6 +294,7 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "has_context",
         "ready_for_model",
         "ready_for_publish",
+        "strict_coverage_intersection",
         "need_price_confirmations",
         "need_odds_sources",
         "need_context_sources",
@@ -267,11 +313,11 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 def main() -> int:
     now = datetime.now(UTC).isoformat()
     d = target_date()
-    min_odds = publish_min_odds_sources()
-    min_context = publish_min_context_sources()
+    min_odds = max(2, publish_min_odds_sources())
+    min_context = max(2, publish_min_context_sources())
     inv_path = DAY_INV_DIR / f"{d}.json"
     inv = load_json(inv_path, {})
-    matches = [row for row in inv.get("matches", []) if isinstance(row, dict)] if isinstance(inv, dict) else []
+    matches, rejected = valid_inventory_rows(inv, d)
     rows = [row_truth(row, min_odds, min_context) for row in matches]
     rows.sort(
         key=lambda x: (str(x.get("kickoff_utc") or ""), str(x.get("league_name") or ""), str(x.get("home_team") or ""))
@@ -285,7 +331,8 @@ def main() -> int:
         "matches_with_2plus_odds_sources": sum(1 for r in rows if r["odds_sources_count"] >= min_odds),
         "matches_with_2plus_context_sources": sum(1 for r in rows if r["context_sources_count"] >= min_context),
         "matches_ready_for_model": sum(1 for r in rows if r["ready_for_model"]),
-        "matches_ready_for_publish": sum(1 for r in rows if r["ready_for_publish"]),
+        "matches_ready_for_publish": 0,
+        "matches_strict_coverage_intersection": sum(1 for r in rows if r["strict_coverage_intersection"]),
     }
     counts["matches_missing_price_2plus"] = max(0, len(rows) - counts["matches_with_2plus_price_confirmations"])
     counts["matches_missing_odds_source_2plus"] = max(0, len(rows) - counts["matches_with_2plus_odds_sources"])
@@ -293,8 +340,10 @@ def main() -> int:
 
     gap_examples = [r for r in rows if r["missing"]][:25]
     payload = {
-        "status": "ok",
+        "status": "partial_invalid_inventory" if rejected else "ok",
         "date_local": d,
+        "identity_rejections": rejected,
+        "coverage_scope": "legacy_inventory_named_sources_not_current_market_evidence",
         "updated_at_utc": now,
         "inventory_path": str(inv_path),
         "min_odds_sources": min_odds,
@@ -303,9 +352,9 @@ def main() -> int:
         "gap_examples": gap_examples,
         "rows": rows,
         "notes": [
-            "odds_sources_count is independent live provider count only: odds_api_io, bzzoiro, sportlogic.",
-            "price_confirmations is bookmaker/line depth and is tracked separately from provider independence.",
-            "ready_for_publish requires 2+ price confirmations, 2+ independent odds sources, and 2+ context sources.",
+            "Named source identities in this dated roster only; no recovery from unscoped sidecars or highwater.",
+            "price_confirmations is distinct named bookmaker depth, not a verified same-line price quorum.",
+            "strict_coverage_intersection is diagnostic; no row has a final publication decision in this report.",
         ],
     }
     write_json(OUT_JSON, payload)

@@ -81,38 +81,37 @@ def test_evidence_key_alias_repairs_runtime_candidate_to_inventory(tmp_path, mon
     assert set(repaired["odds_sources"]) == {"bzzoiro", "odds_api_io"}
 
 
-def test_coverage_truth_uses_metadata_counts(tmp_path, monkeypatch):
+def test_coverage_truth_rejects_anonymous_metadata_counts(tmp_path, monkeypatch):
     copy_script(tmp_path, "build_day_inventory_coverage_truth.py")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DAY_INVENTORY_TARGET_DATE", "2026-05-24")
+    monkeypatch.setenv("DAY_INVENTORY_TARGET_DATE", "2026-05-25")
+    monkeypatch.setenv("APP_TIMEZONE", "Europe/Moscow")
     write_json(
-        tmp_path / ".data/day_inventory/2026-05-24.json",
-        {
-            "matches": [
-                {
-                    "match_key": "2026-05-25|columbus crew 2|toronto",
-                    "kickoff_utc": "2026-05-25T00:00:00+00:00",
-                    "home_team": "Columbus Crew 2",
-                    "away_team": "Toronto FC II",
-                    "coverage": {"odds": True, "context": True},
-                    "metadata": {
-                        "independent_odds_sources_count": 2,
-                        "price_confirmation_sources_count": 2,
-                        "context_sources_count": 4,
-                    },
-                    "odds_sources": ["odds_api_io", "bzzoiro"],
-                    "context_sources": [],
-                }
-            ]
-        },
+        tmp_path / ".data/day_inventory/2026-05-25.json",
+        {"date_local": "2026-05-25", "matches": [{
+            "match_key": "2026-05-25|columbus crew 2|toronto",
+            "kickoff_utc": "2026-05-25T00:00:00+00:00",
+            "home_team": "Columbus Crew 2", "away_team": "Toronto FC II",
+            "source_ids": {"odds_api_io": "fixture1"},
+            "coverage": {"odds": True, "context": True, "ready_for_model": True},
+            "metadata": {"independent_odds_sources_count": 2, "price_confirmation_sources_count": 4,
+                         "context_sources_count": 4, "books_count": 4},
+            "odds_sources": ["odds_api_io_account1", "odds_api_io_account2", "sportlogic"],
+            "books": ["Unibet", "Unibet"],
+            "context_sources": ["model_xg", "weatherapi", "context_source_1", "sportlogic"],
+        }]},
     )
     try:
         runpy.run_path(str(Path.cwd() / "scripts/build_day_inventory_coverage_truth.py"), run_name="__main__")
     except SystemExit as exc:
         assert exc.code in (0, None)
-    payload = json.loads((tmp_path / ".data/exports/latest-day-inventory-coverage-truth.json").read_text(encoding="utf-8"))
-
-    assert payload["counts"]["matches_with_2plus_price_confirmations"] == 1
-    assert payload["counts"]["matches_with_2plus_odds_sources"] == 1
-    assert payload["counts"]["matches_with_2plus_context_sources"] == 1
-    assert payload["counts"]["matches_ready_for_publish_strict"] == 1
+    payload = json.loads((tmp_path / ".data/exports/latest-day-inventory-coverage-truth.json").read_text())
+    assert payload["counts"]["matches_total"] == 1
+    assert payload["counts"]["matches_with_2plus_price_confirmations"] == 0
+    assert payload["counts"]["matches_with_2plus_odds_sources"] == 0
+    assert payload["counts"]["matches_with_2plus_context_sources"] == 0
+    assert payload["counts"]["matches_ready_for_publish"] == 0
+    assert payload["counts"]["matches_strict_coverage_intersection"] == 0
+    assert payload["rows"][0]["odds_sources"] == ["odds_api_io"]
+    assert payload["rows"][0]["context_sources"] == []
+    assert payload["rows"][0]["books_count"] == 1
