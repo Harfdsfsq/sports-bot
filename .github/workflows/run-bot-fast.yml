@@ -20,20 +20,17 @@ on:
         required: false
         default: "true"
 
+# Retired fast entry point: use the same checked-out ref and safety controls as
+# run-bot. Never implicitly dispatch the repository's default branch.
 permissions:
-  actions: write
   contents: read
-
-concurrency:
-  group: run-bot-fast-dispatch-main
-  cancel-in-progress: true
+  actions: read
 
 jobs:
-  dispatch-rules-production:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Fast mode retired; dispatch canonical production pipeline
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh workflow run run-bot-rules.yml --repo "$GH_REPO"
+  daily:
+    uses: ./.github/workflows/run-bot-rules.yml
+    with:
+      dry_run: true
+      price_watch_only: false
+      max_picks: "2"
+    secrets: inherit
