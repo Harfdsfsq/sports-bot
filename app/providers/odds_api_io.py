@@ -579,7 +579,13 @@ class OddsApiIoProvider:
                 matched_items.sort(key=lambda row: queue_order[row["match"].match_key])
             else:
                 matched_items.sort(key=lambda row: self._match_priority(row["match"], now))
-            matched_items = self._unique_event_targets(matched_items, stats)
+            matched_items = self._unique_event_targets(matched_items, stats, daily=daily)
+            if daily:
+                exact_ids = set(stats["exact_registry_duplicate_event_ids"])
+                exact_keys = {row["match"].match_key for row in matched_items if row.get("exact_registry_duplicate")}
+                for key, diagnostic in diagnostics.items():
+                    if diagnostic.get("event_id") in exact_ids and key not in exact_keys:
+                        diagnostic["reason"] = "shared_event_routed_to_exact_bound_card"
             max_fetch = max(1, int(getattr(self.settings, "max_matches_for_odds_fetch", 40) or 40))
             if len(matched_items) > max_fetch:
                 matched_items = matched_items[:max_fetch]
@@ -636,6 +642,10 @@ class OddsApiIoProvider:
                                 k: event_payload.get(k) for k in ("id", "home", "away", "date", "status", "league", "homeId", "awayId")
                             }
                             reason = quote_identity_reason(event_payload, row["match"], event_id)
+                            if not reason and row.get("exact_registry_duplicate") and not self._exact_bound_fixture(
+                                event_payload, row["match"], event_id
+                            ):
+                                reason = "fixture_identity_mismatch"
                             if reason:
                                 account_result["result"] = reason
                                 continue
@@ -1298,7 +1308,46 @@ class OddsApiIoProvider:
         }
 
     @staticmethod
-    def _unique_event_targets(items, stats):
+    def _exact_bound_fixture(raw, match, event_id):
+        """Check exact ordered names, competition, kickoff and the bound ID."""
+        from app.services.daily_match_registry import parse_time
+        from app.services.odds_line_audit import quote_identity_reason
+
+        kickoff = parse_time(raw.get("date"))
+        league = raw.get("league")
+        league_name = league.get("name") if isinstance(league, dict) else None
+        source_ids = match.metadata.get("provider_source_ids") or match.metadata.get("day_inventory_source_ids") or {}
+        return bool(
+            isinstance(league_name, str) and league_name.strip() and kickoff
+            and isinstance(source_ids, dict)
+            and str(source_ids.get("odds_api_io")) == str(event_id)
+            and match.commence_time == kickoff
+            and match.home_team == raw.get("home")
+            and match.away_team == raw.get("away")
+            and match.league_name == league_name
+            and quote_identity_reason(raw, match, event_id) is None
+        )
+
+    @staticmethod
+    def _exact_registry_duplicate_target(rows):
+        """Prefer a unique, already bound card when discovery confirms it.
+
+        A discovery timestamp alone cannot favor a fuzzy, unbound card over
+        the exact provider fixture. No identity is transferred to other cards;
+        the actual batch quote must independently pass the exact same check.
+        """
+        raw_events = [row["event"]["raw"] for row in rows if isinstance(row["event"].get("raw"), dict)]
+        if len(raw_events) != 1:
+            return None
+        event_id = rows[0]["event"]["id"]
+        candidates = [
+            row for row in rows
+            if OddsApiIoProvider._exact_bound_fixture(raw_events[0], row["match"], event_id)
+        ]
+        return {**candidates[0], "exact_registry_duplicate": True} if len(candidates) == 1 else None
+
+    @staticmethod
+    def _unique_event_targets(items, stats, *, daily=False):
         """One request target per event; disputed identities receive no quotes."""
         from app.services.fixture_identity import same_team_identity
         groups = defaultdict(list)
@@ -1307,10 +1356,18 @@ class OddsApiIoProvider:
         unique = []
         stats['duplicate_event_targets_removed'] = len(items) - len(groups)
         stats['conflicting_event_targets'] = 0
+        if daily:
+            stats['exact_registry_duplicate_event_ids'] = []
         for rows in groups.values():
             if len(rows) == 1:
                 unique.append(rows[0])
                 continue
+            if daily:
+                exact_bound = OddsApiIoProvider._exact_registry_duplicate_target(rows)
+                if exact_bound is not None:
+                    unique.append(exact_bound)
+                    stats["exact_registry_duplicate_event_ids"].append(int(exact_bound["event"]["id"]))
+                    continue
             # Discovery may resolve an obsolete registry kickoff. Prefer the
             # actual event timestamp, never the fixture nearest the current run.
             exact_time = [row for row in rows if row['event'].get('commence_time') == row['match'].commence_time]
