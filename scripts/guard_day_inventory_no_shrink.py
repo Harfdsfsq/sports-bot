@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 ROOT = Path(".").resolve()
 DAY_DIR = ROOT / ".data" / "day_inventory"
@@ -19,16 +20,22 @@ HIGHWATER_NAMES = ("best-day-inventory-highwater.json", "highwater.json", "large
 CONFLICT_MARKERS = ("<" * 7, "=" * 7, ">" * 7)
 
 
+def _timezone() -> ZoneInfo:
+    try:
+        return ZoneInfo(os.getenv("APP_TIMEZONE") or os.getenv("TZ") or "Europe/Moscow")
+    except Exception:
+        return ZoneInfo("UTC")
+
+
 def _target_date() -> str:
     explicit = str(os.getenv("DAY_INVENTORY_TARGET_DATE") or os.getenv("DAY_INVENTORY_CACHE_DATE") or "").strip()
     if explicit:
         return explicit[:10]
     try:
-        from zoneinfo import ZoneInfo
-        tz = ZoneInfo(os.getenv("APP_TIMEZONE") or os.getenv("TZ") or "Europe/Moscow")
-        return datetime.now(timezone.utc).astimezone(tz).date().isoformat()
+        tz = _timezone()
+        return datetime.now(UTC).astimezone(tz).date().isoformat()
     except Exception:
-        return datetime.now(timezone.utc).date().isoformat()
+        return datetime.now(UTC).date().isoformat()
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -63,9 +70,45 @@ def _payload_date(payload: dict[str, Any] | None) -> str:
     return ""
 
 
+def _valid_count(payload: dict[str, Any] | None, target_date: str) -> int:
+    """Never promote a different day's, unidentified or duplicate fixture snapshot."""
+    if _payload_date(payload) != target_date:
+        return 0
+    rows = _rows(payload)
+    if not payload or not isinstance(payload.get("matches"), list) or len(rows) != len(payload["matches"]):
+        return 0
+    keys: set[str] = set()
+    provider_ids: set[tuple[str, str]] = set()
+    for row in rows:
+        key = str(row.get("canonical_match_id") or row.get("match_key") or "").strip()
+        home = str(row.get("home_team") or row.get("home") or "").strip().casefold()
+        away = str(row.get("away_team") or row.get("away") or "").strip().casefold()
+        if not key or key in keys or not home or not away or home == away:
+            return 0
+        try:
+            kickoff = datetime.fromisoformat(str(row.get("kickoff_utc") or row.get("commence_time") or ""))
+        except ValueError:
+            return 0
+        if kickoff.tzinfo is None or kickoff.astimezone(_timezone()).date().isoformat() != target_date:
+            return 0
+        ids = row.get("source_ids")
+        if not isinstance(ids, dict):
+            return 0
+        row_ids = {
+            (str(provider).strip().casefold(), str(value).strip())
+            for provider, value in ids.items()
+            if str(provider).strip() and isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip()
+        }
+        if not row_ids or provider_ids.intersection(row_ids):
+            return 0
+        provider_ids.update(row_ids)
+        keys.add(key)
+    return len(keys)
+
+
 def _score(payload: dict[str, Any], path: Path, target_date: str) -> tuple[int, int, int, int, str]:
     rows = _rows(payload)
-    total = len(rows)
+    total = _valid_count(payload, target_date)
     with_odds = 0
     with_context = 0
     ready = 0
@@ -74,8 +117,7 @@ def _score(payload: dict[str, Any], path: Path, target_date: str) -> tuple[int, 
         with_odds += int(bool(cov.get("odds") or cov.get("has_odds") or row.get("odds") or row.get("has_odds")))
         with_context += int(bool(cov.get("context") or cov.get("has_context") or row.get("context") or row.get("has_context")))
         ready += int(bool(cov.get("ready_for_model") or row.get("ready_for_model")))
-    payload_date = _payload_date(payload)
-    date_ok = 1 if not payload_date or payload_date == target_date else 0
+    date_ok = int(total > 0)
     return (date_ok, total, with_odds + with_context + ready, int(path.stat().st_mtime), str(path))
 
 
@@ -123,7 +165,7 @@ def _best_payload(target_date: str) -> tuple[Path | None, dict[str, Any] | None,
         if payload is None or not _rows(payload):
             continue
         score = _score(payload, path, target_date)
-        if score > best_score:
+        if score[0] and score > best_score:
             best_path = path
             best_payload = payload
             best_score = score
@@ -136,10 +178,10 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _write_highwater(payload: dict[str, Any], target_date: str) -> list[str]:
-    if not _rows(payload):
+    if not _valid_count(payload, target_date):
         return []
     payload = dict(payload)
-    payload["highwater_updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+    payload["highwater_updated_at_utc"] = datetime.now(UTC).isoformat()
     changed: list[str] = []
     for path in _highwater_paths(target_date):
         _write_json(path, payload)
@@ -147,11 +189,11 @@ def _write_highwater(payload: dict[str, Any], target_date: str) -> list[str]:
     return changed
 
 
-def _copy_payload_to_aliases(payload: dict[str, Any], target_date: str, *, force: bool = False) -> list[str]:
+def _copy_payload_to_aliases(payload: dict[str, Any], target_date: str) -> list[str]:
     DAY_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     changed: list[str] = []
-    incoming_rows = len(_rows(payload))
+    incoming_rows = _valid_count(payload, target_date)
     if incoming_rows <= 0:
         return changed
     for path in (
@@ -165,7 +207,7 @@ def _copy_payload_to_aliases(payload: dict[str, Any], target_date: str, *, force
         CACHE_DIR / "today.json",
     ):
         old = _load_json(path)
-        if not force and len(_rows(old)) >= incoming_rows:
+        if _valid_count(old, target_date) >= incoming_rows:
             continue
         _write_json(path, payload)
         changed.append(str(path))
@@ -202,9 +244,9 @@ def snapshot() -> dict[str, Any]:
     dedupe_report = _dedupe_inventory_if_available()
     best_path, best_payload, best_score = _best_payload(target_date)
     date_payload = _load_json(DAY_DIR / f"{target_date}.json")
-    date_rows = len(_rows(date_payload))
+    date_rows = _valid_count(date_payload, target_date)
     report: dict[str, Any] = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "mode": "snapshot",
         "target_date": target_date,
         "semantic_dedupe": dedupe_report,
@@ -218,10 +260,10 @@ def snapshot() -> dict[str, Any]:
     if best_payload is not None and best_score[1] > 0:
         report["highwater_paths"] = _write_highwater(best_payload, target_date)
         report["status"] = "snapshotted_highwater"
-        if best_score[1] > date_rows:
-            report["changed_paths"] = _copy_payload_to_aliases(best_payload, target_date, force=True)
+        report["changed_paths"] = _copy_payload_to_aliases(best_payload, target_date)
+        if report["changed_paths"]:
             report["status"] = "highwater_snapshot_promoted"
-    report["date_file_matches_after"] = len(_rows(_load_json(DAY_DIR / f"{target_date}.json")))
+    report["date_file_matches_after"] = _valid_count(_load_json(DAY_DIR / f"{target_date}.json"), target_date)
     _write_json(REPORT_PATH, report)
     return report
 
@@ -232,9 +274,9 @@ def repair() -> dict[str, Any]:
     current_path, current_payload, current_score = _best_payload(target_date)
     current_rows = current_score[1]
     date_payload = _load_json(DAY_DIR / f"{target_date}.json")
-    date_rows = len(_rows(date_payload))
+    date_rows = _valid_count(date_payload, target_date)
     report: dict[str, Any] = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "mode": "repair",
         "target_date": target_date,
         "target_expand_repair": expand_report,
@@ -249,21 +291,21 @@ def repair() -> dict[str, Any]:
     changed: list[str] = []
     if current_payload is not None and current_rows > 0:
         report["highwater_paths"] = _write_highwater(current_payload, target_date)
-        if current_rows > date_rows:
-            changed = _copy_payload_to_aliases(current_payload, target_date, force=True)
+        changed = _copy_payload_to_aliases(current_payload, target_date)
+        if changed:
             report["status"] = "promoted_current_high_watermark"
             report["changed_paths"] = changed
     else:
         report["status"] = "no_inventory_available"
 
     post_payload = _load_json(DAY_DIR / f"{target_date}.json")
-    post_rows = len(_rows(post_payload))
+    post_rows = _valid_count(post_payload, target_date)
     if current_payload is not None and current_rows > post_rows:
-        extra = _copy_payload_to_aliases(current_payload, target_date, force=True)
+        extra = _copy_payload_to_aliases(current_payload, target_date)
         changed.extend([path for path in extra if path not in changed])
         report["changed_paths"] = changed
         report["status"] = "promoted_current_high_watermark"
-        post_rows = len(_rows(_load_json(DAY_DIR / f"{target_date}.json")))
+        post_rows = _valid_count(_load_json(DAY_DIR / f"{target_date}.json"), target_date)
     report["date_file_matches_after"] = post_rows
     _write_json(REPORT_PATH, report)
     return report

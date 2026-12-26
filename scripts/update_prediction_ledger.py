@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Append real prediction candidates to the forward-test ledger.
 
 v8 notes:
@@ -12,15 +10,18 @@ v8 notes:
   from the same match/family/selection.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-UTC = timezone.utc
+from app.services.runtime_error_diagnostics import runtime_error_from_log
+
 ROOT = Path(".").resolve()
 EXPORT_DIR = ROOT / ".data" / "exports"
 LEDGER = ROOT / ".data" / "prediction-ledger.jsonl"
@@ -268,30 +269,10 @@ def existing_ids() -> set[str]:
 
 
 def runtime_error_row() -> dict[str, Any] | None:
-    try:
-        if not RUN_LOG.exists() or RUN_LOG.stat().st_size <= 0:
-            return None
-        text = RUN_LOG.read_text(encoding="utf-8", errors="replace")
-    except Exception:
+    error = runtime_error_from_log(RUN_LOG)
+    if not error:
         return None
-
-    fatal_markers = (
-        "Traceback (most recent call last)",
-        "AttributeError: 'RuntimePreflight' object has no attribute 'apply_phase_policy'",
-        "Usage: python -m app.cli run-once",
-    )
-    if not any(marker in text for marker in fatal_markers):
-        return None
-
-    fallback = load_json(EXPORT_DIR / "latest-controlled-fallback-report.json", {})
-    fallback_seen = 0
-    if isinstance(fallback, dict):
-        fallback_seen = as_int(fallback.get("candidates_seen"), 0) or len(fallback.get("evaluated") or [])
-    old_preflight_crash = "RuntimePreflight" in text and "apply_phase_policy" in text and "AttributeError:" in text
-    if not old_preflight_crash and fallback_seen > 0:
-        return None
-
-    reason = "runtime_preflight_apply_phase_policy_missing" if old_preflight_crash else "runtime_error"
+    reason = error["reason"]
     run_id = os.getenv("GITHUB_RUN_ID") or datetime.now(UTC).strftime("%Y%m%d%H%M%S")
     return {
         "ledger_id": f"{run_id}|runtime_error|{reason}",
@@ -330,7 +311,7 @@ def collect_current_rows_with_audit() -> tuple[list[dict[str, Any]], dict[str, A
             "line_less_rows_collapsed": 0,
             "line_less_rows_ambiguous": 0,
             "excluded_coverage_only_rows": 0,
-            "prediction_rows": 1,
+            "prediction_rows": 0,
             "runtime_error_rows": 1,
         }
 
@@ -430,7 +411,7 @@ def missing_core(row: dict[str, Any]) -> bool:
 
 def is_coverage_only_ledger_row(row: dict[str, Any]) -> bool:
     stages = set(str(x) for x in (row.get("stage_seen") or []))
-    return bool(stages) and not bool(stages & PREDICTION_STAGES)
+    return row.get("status") != "runtime_error" and bool(stages) and not bool(stages & PREDICTION_STAGES)
 
 
 def prune_current_run_coverage_only(run_id: str) -> int:
@@ -455,7 +436,7 @@ def summarize(current_run_id: str, audit: dict[str, Any]) -> dict[str, Any]:
     rows_existing = read_ledger_rows()
     current = [r for r in rows_existing if str(r.get("run_id") or "") == str(current_run_id)]
     by_status = Counter(str(r.get("status") or "unknown") for r in rows_existing)
-    by_reason = Counter()
+    by_reason: Counter[str] = Counter()
     for row in rows_existing:
         for reason in row.get("reasons") or []:
             by_reason[str(reason)] += 1

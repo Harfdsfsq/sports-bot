@@ -168,7 +168,8 @@ def test_report_surfaces_runner_error_instead_of_historical_publication(
     _write(tmp_path / "latest-pending-bets.json", [])
     _write(
         tmp_path / "debug.json",
-        {"error": "ValueError: not enough values to unpack (expected 2, got 0)"},
+        {"summary": {"started_time_utc": (now - timedelta(minutes=8)).isoformat()},
+         "error": "ValueError: not enough values to unpack (expected 2, got 0)"},
     )
 
     repaired = report_v14.repair_payload(_payload(), now=now)

@@ -5,12 +5,14 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from app.providers.allsportsapi import AllSportsApiOddsProvider
 from app.services import allsportsapi_full_cohort_patch as allsports_patch
 from app.services import daily_coverage_full_inventory_provider_patch as full_scope_patch
 from app.services import strict_coverage_inventory_sync as strict_sync
 from app.services.daily_coverage_assignments import build_assignments
-from scripts import send_harizon_telegram_run_report_v13 as report_v13
+from scripts import send_harizon_telegram_run_report_v8 as report_v8
 
 
 def _row(index: int, *, kickoff: datetime | None = None) -> dict[str, Any]:
@@ -81,17 +83,29 @@ def test_selector_keeps_best_partial_rows_and_rotates_exploration(monkeypatch) -
     assert first_keys != second_keys
 
 
-def test_assignments_target_all_300_uncovered_rows(monkeypatch) -> None:
+@pytest.mark.parametrize("focused", [False, True])
+def test_assignments_target_all_300_uncovered_rows(monkeypatch, focused) -> None:
+    monkeypatch.setenv("FOCUSED_ALPHA_PROVIDER_ROUTING_ENABLED", str(focused).lower())
+    monkeypatch.setenv("FOCUSED_ALPHA_ODDS_REFRESH_MATCHES", "40")
+    monkeypatch.setenv("FOCUSED_ALPHA_CONTEXT_ENRICH_MATCHES", "30")
+    monkeypatch.setenv("FOCUSED_ALPHA_ODDS_API_IO_OFFERS_BUDGET", "40")
+    monkeypatch.setenv("FOCUSED_ALPHA_SSTATS_CONTEXT_BUDGET", "30")
     monkeypatch.setenv("SSTATS_PARI_DETAIL_MATCH_LIMIT", "300")
     monkeypatch.setenv("BZZOIRO_RUNTIME_DETAIL_MATCH_LIMIT", "300")
     monkeypatch.setenv("SPORTLOGIC_MATCH_LIMIT", "300")
     assignments = build_assignments([_row(index) for index in range(300)], 3)
-    assert len(assignments["odds_api_io"]["offers"]) == 300
-    assert len(assignments["sstats_pari"]["offers"]) == 300
-    assert len(assignments["bzzoiro"]["offers"]) == 300
-    assert len(assignments["sstats"]["context"]) == 300
-    assert len(assignments["bzzoiro"]["context"]) == 300
-    assert len(assignments["espn"]["context"]) == 300
+    if focused:
+        assert len(assignments["odds_api_io"]["offers"]) == 40
+        assert len(assignments["sstats"]["context"]) == 30
+        assert len({key for roles in assignments.values() for key in roles.get("offers", [])}) <= 40
+        assert len({key for roles in assignments.values() for key in roles.get("context", [])}) <= 30
+    else:
+        assert len(assignments["odds_api_io"]["offers"]) == 300
+        assert len(assignments["sstats_pari"]["offers"]) == 300
+        assert len(assignments["bzzoiro"]["offers"]) == 300
+        assert len(assignments["sstats"]["context"]) == 300
+        assert len(assignments["bzzoiro"]["context"]) == 300
+        assert len(assignments["espn"]["context"]) == 300
 
 
 def test_full_day_provider_scope_does_not_expand_candidate_window(monkeypatch) -> None:
@@ -164,38 +178,25 @@ def test_allsports_partial_cache_cannot_hide_uncovered_matches(monkeypatch) -> N
         AllSportsApiOddsProvider._prioritize_matches = original_prioritize
 
 
-def test_russian_report_uses_exact_verified_percentages_and_preserves_publish_count(monkeypatch) -> None:
-    monkeypatch.setattr(
-        report_v13,
-        "_verified_counts",
-        lambda: {
-            "total": 300,
-            "line1": 300,
-            "context1": 299,
-            "books2": 300,
-            "odds2": 300,
-            "context2": 300,
-            "model": 300,
-            "a": 300,
-            "b": 300,
-        },
-    )
-    text = """📦 Инвентарь и покрытие
-• 1+ линия: 10/300 (3%) | 1+ контекст: 10/300 (3%)
-• 2+ букмекера: 10/300 (3%)
-• 2+ independent odds-source: 10/300 (3%)
-• 2+ контекста: 10/300 (3%)
-• Готово для модели: 10/300 (3%)
-
-🏷️ A/B-tier публикация
-• A-tier strict-ready: 10 | main опубликовано: 2
-• B-tier 2+ line/2+ bookmaker/2+ context coverage: 10 | fallback опубликовано: 1
-• A-cover 2+ odds-source ∩ 2+ букмекера ∩ 2+ контекста: 10 матчей; B-cover strict intersection: 10 матчей.
-"""
-    rendered = report_v13._render_verified(text)
-    assert "1+ линия: 300/300 (100%)" in rendered
-    assert "1+ контекст: 299/300 (99%)" in rendered
-    assert "2+ независимых источника линий: 300/300 (100%)" in rendered
-    assert "2+ независимых контекста: 300/300 (100%)" in rendered
-    assert "A-tier coverage-ready: 300/300 | main опубликовано: 2" in rendered
-    assert "B-tier coverage-ready: 300/300 | fallback опубликовано: 1" in rendered
+def test_russian_report_uses_exact_verified_percentages_and_preserves_publish_count() -> None:
+    text = report_v8.render({
+        "coverage": {"day_inventory_total": 300, "matches_with_offers": 10},
+        "funnel": {"published_count": 3, "fallback_published_count": 1},
+        "diagnostics": {"coverage_truth": {"counts": {
+            "matches_total": 300,
+            "matches_with_odds": 300,
+            "matches_with_context": 299,
+            "matches_with_2plus_price_confirmations": 250,
+            "matches_with_2plus_odds_sources": 300,
+            "matches_with_2plus_context_sources": 299,
+            "matches_ready_for_model": 299,
+            "matches_ready_for_publish": 240,
+        }}},
+    })
+    assert "1+ линия: 300/300 (100%)" in text
+    assert "1+ контекст: 299/300 (99.7%)" in text
+    assert "2+ независимых источника линий: 300/300 (100%)" in text
+    assert "2+ независимых контекста: 299/300 (99.7%)" in text
+    assert "A/B legacy coverage intersection: 240/300 (80%)" in text
+    assert "Ready publish fresh: н/д" in text
+    assert "Опубликовано: 3 | fallback опубликовано: 1" in text

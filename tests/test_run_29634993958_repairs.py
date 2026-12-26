@@ -113,11 +113,7 @@ def test_coverage_filter_bridges_inventory_and_runtime_keys(monkeypatch) -> None
     monkeypatch.setattr(
         coverage_plan,
         "load_plan",
-        lambda: {
-            "assignments": {
-                "sstats": {"context": [f"{local_date}|Beta FC|Alpha FC"]}
-            }
-        },
+        lambda: {"assignments": {"sstats": {"context": [f"{local_date}|Beta FC|Alpha FC"]}}},
     )
     assert coverage_plan.filter_matches("sstats", "fetch_context", [match]) == [match]
 
@@ -133,10 +129,7 @@ def test_sstats_team_resolver_rejects_short_and_phonetic_collisions() -> None:
         )
         == "logan roos"
     )
-    assert (
-        sstats_alias_patch._resolve_team_key_strict(None, "Bologna", keys, {})
-        == "bologna"
-    )
+    assert sstats_alias_patch._resolve_team_key_strict(None, "Bologna", keys, {}) == "bologna"
     assert (
         sstats_alias_patch._resolve_team_key_strict(
             None,
@@ -172,11 +165,15 @@ def test_source_repair_collapses_sidecar_to_actual_source(monkeypatch, tmp_path:
                 "context": {
                     "openligadb": {
                         "updated_at_utc": "2026-07-18T01:00:00+00:00",
-                        "data": {"source": "clubelo", "payload": {}},
+                        "data": {"source": "clubelo", "payload": {"home_elo": 1500, "away_elo": 1400}},
                     },
                     "clubelo": {
                         "updated_at_utc": "2026-07-18T02:00:00+00:00",
-                        "data": {"source": "clubelo", "payload": {}},
+                        "data": {"source": "clubelo", "payload": {"home_elo": 1500, "away_elo": 1400}},
+                    },
+                    "sstats": {
+                        "updated_at_utc": "2026-07-18T03:00:00+00:00",
+                        "data": {"source": "sstats", "payload": {}},
                     },
                 }
             }
@@ -199,6 +196,10 @@ def test_source_repair_collapses_sidecar_to_actual_source(monkeypatch, tmp_path:
     assert result["entries_moved_to_actual_source"] == 1
     assert list(repaired_evidence["matches"]["m"]["context"]) == ["clubelo"]
     assert repaired_ledger["matches"]["m"]["context_sources"] == ["clubelo"]
+    assert result["entries_removed_non_independent"] == 1
+    assert (
+        repaired_evidence["matches"]["m"]["unverified_source_entries"]["context"]["sstats"][0]["data"]["payload"] == {}
+    )
 
 
 def test_fixed_cohort_does_not_rotate_after_kickoff(monkeypatch, tmp_path: Path) -> None:

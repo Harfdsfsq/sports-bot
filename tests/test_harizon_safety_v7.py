@@ -46,7 +46,8 @@ def test_dedupe_key_normalizes_ru_under_and_english_under():
 
 
 def test_guarded_same_candidate_normalizes_selection_text():
-    mod = load_module('scripts/publish_controlled_fallback_guarded.py', 'pcfg_safety_v7')
+    from scripts import publish_controlled_fallback as mod
     a = {'match_key': 'm1', 'family': 'totals', 'selection': 'Меньше', 'point': 3.5}
     b = {'match_key': 'm1', 'market_family': 'totals', 'selection_key': 'under', 'selection': 'Under', 'point': '3.50'}
-    assert mod._same_candidate(a, b) is True
+    assert mod.canonical_publication_key(a) == mod.canonical_publication_key(b)
+    assert mod.canonical_publication_key(a) != mod.canonical_publication_key({**b, 'match_key': 'm2'})

@@ -51,8 +51,22 @@ def _candidate(commence_time: datetime) -> CandidateBet:
             "context_sources": ["sstats", "football_data"],
         },
         raw_bucket_offers=[
-            {"source": "odds_api_io", "bookmaker": "Bet365", "family": "totals", "selection": "Over", "point": 2.5, "price": 2.04},
-            {"source": "bzzoiro", "bookmaker": "Unibet", "family": "totals", "selection": "Over", "point": 2.5, "price": 2.05},
+            {
+                "source": "odds_api_io",
+                "bookmaker": "Bet365",
+                "family": "totals",
+                "selection": "Over",
+                "point": 2.5,
+                "price": 2.04,
+            },
+            {
+                "source": "bzzoiro",
+                "bookmaker": "Unibet",
+                "family": "totals",
+                "selection": "Over",
+                "point": 2.5,
+                "price": 2.05,
+            },
         ],
     )
 
@@ -79,10 +93,21 @@ def test_b_tier_bookmaker_quorum_requires_two_books(monkeypatch):
     state_path = f".data/test-line-movement-one-book-blocked/{uuid4().hex}.json"
     monkeypatch.setenv("LINE_MOVEMENT_STATE_PATH", state_path)
     monkeypatch.setenv("PUBLISH_TIER_B_MIN_BOOKS", "2")
+    monkeypatch.setenv("PUBLISH_MIN_BOOKS", "2")
+    monkeypatch.setenv("PUBLISH_MIN_ODDS_SOURCES", "2")
+    monkeypatch.setenv("PUBLISH_TIER_B_MIN_ODDS_SOURCES", "2")
+    monkeypatch.setenv("PUBLICATION_PROFILE", "legacy")
     item = _candidate(now + timedelta(minutes=80))
     item.books_count = 1
     item.raw_bucket_offers = [
-        {"source": "odds_api_io", "bookmaker": "Bet365", "family": "totals", "selection": "Over", "point": 2.5, "price": 2.04},
+        {
+            "source": "odds_api_io",
+            "bookmaker": "Bet365",
+            "family": "totals",
+            "selection": "Over",
+            "point": 2.5,
+            "price": 2.04,
+        },
     ]
     item.source_summary["books"] = ["Bet365"]
     item.source_summary["sources"] = ["odds_api_io"]
@@ -91,7 +116,12 @@ def test_b_tier_bookmaker_quorum_requires_two_books(monkeypatch):
 
     assert decision.passed is False
     assert decision.tier == "blocked"
-    assert any("odds_sources=1/2" in reason and "bookmakers=1/2" in reason for reason in decision.reasons)
+    assert decision.report["odds_sources_count"] <= 1
+    assert decision.report["books_count"] <= 1
+    assert not decision.report["tier_b_strict_coverage_passed"]
+    assert decision.report["tier_thresholds"]["B"]["min_independent_odds_sources"] == 2
+    assert decision.report["tier_thresholds"]["B"]["min_bookmakers_or_price_confirmations"] == 2
+    assert decision.reasons
 
 
 def test_first_snapshot_waits_when_scheduled_cron_exists_before_kickoff(monkeypatch):

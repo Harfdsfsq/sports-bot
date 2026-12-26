@@ -63,7 +63,7 @@ def test_odds_api_io_stops_event_paging_on_auth_error(tmp_path, monkeypatch):
             calls.append({"url": url, "params": dict(params or {})})
             return _FakeOddsApiIoResponse()
 
-    monkeypatch.setattr("app.providers.odds_api_io.httpx.AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr("app.providers.odds_api_io.BudgetedAsyncClient", FakeAsyncClient)
     settings = Settings(
         _env_file=None,
         odds_api_io_key="bad-key",
@@ -319,6 +319,9 @@ def test_odds_api_io_stops_auth_failed_account_after_first_rejection(tmp_path, m
 
 
 def test_odds_api_io_full_auth_failure_activates_cooldown(tmp_path, monkeypatch):
+    # The legacy profile uses the global cooldown; daily_quality uses the
+    # shared credential-specific governor, covered by native budget tests.
+    monkeypatch.delenv("PUBLICATION_PROFILE", raising=False)
     cooldown_path = tmp_path / "odds-api-cooldown.json"
     monkeypatch.setenv("ODDS_API_IO_COOLDOWN_PATH", str(cooldown_path))
     monkeypatch.setenv("ODDS_API_IO_AUTH_ERROR_COOLDOWN_MINUTES", "60")
@@ -338,7 +341,7 @@ def test_odds_api_io_full_auth_failure_activates_cooldown(tmp_path, monkeypatch)
             calls.append({"url": url, "params": dict(params or {})})
             return _FakeOddsApiIoResponse()
 
-    monkeypatch.setattr("app.providers.odds_api_io.httpx.AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr("app.providers.odds_api_io.BudgetedAsyncClient", FakeAsyncClient)
     settings = Settings(
         _env_file=None,
         odds_api_io_key="bad-key",
@@ -537,6 +540,8 @@ def test_request_budget_final_env_keeps_strict_publish_contract(monkeypatch):
     monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("MANUAL_CONTROLLED_PUBLISH_ENABLED", "false")
+    monkeypatch.delenv("HARIZON_MANUAL_DRY_RUN", raising=False)
+    monkeypatch.delenv("RUN_MODE", raising=False)
 
     env = final_market_integrity_env()
     check = market_integrity_check(env, "test")
@@ -547,7 +552,11 @@ def test_request_budget_final_env_keeps_strict_publish_contract(monkeypatch):
     assert env["CONTROLLED_FALLBACK_MIN_ODDS_SOURCES"] == "2"
     assert env["CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS"] == "2"
     assert env["CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM"] == "true"
+    assert env["CONTROLLED_FALLBACK_SEND_TELEGRAM"] == "false"
+    assert env["CONTROLLED_FALLBACK_DRY_RUN"] == "true"
     assert check["status"] == "ok"
+    env["CONTROLLED_FALLBACK_MIN_ODDS_SOURCES"] = "1"
+    assert market_integrity_check(env, "test")["status"] == "failed"
 
 
 def test_xg_guard_allows_conservative_total_model(monkeypatch):

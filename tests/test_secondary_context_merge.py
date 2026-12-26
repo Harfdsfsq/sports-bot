@@ -13,7 +13,7 @@ def load_module(path: Path):
     return module
 
 
-def test_merge_adds_highlightly_context_source(tmp_path, monkeypatch):
+def test_fixture_probe_does_not_add_highlightly_context_source(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / '.data/exports').mkdir(parents=True)
     probe = {
@@ -34,18 +34,21 @@ def test_merge_adds_highlightly_context_source(tmp_path, monkeypatch):
     assert module.main() == 0
 
     merged = json.loads((tmp_path / '.data/exports/latest-context-source-index.json').read_text(encoding='utf-8'))
-    assert merged['by_match']['soccer|cerezo osaka|tokyo|2026-05-30'] == ['highlightly', 'sstats']
-    assert merged['source_counts']['highlightly'] == 1
+    assert merged == index
     report = json.loads((tmp_path / '.data/exports/latest-targeted-secondary-context-merge.json').read_text(encoding='utf-8'))
-    assert report['additions'] == 1
-    assert report['context_2plus_after'] == report['context_2plus_before'] + 1
+    assert report['additions'] == 0
+    assert report['fixture_observations_not_context'] == 1
+    assert report['index_modified'] is False
+    assert report['context_2plus_after'] == report['context_2plus_before']
 
 
-def test_probe_matches_highlightly_nested_team_names():
+def test_probe_matches_highlightly_nested_team_names(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     module = load_module(Path(__file__).resolve().parents[1] / 'scripts' / 'probe_targeted_secondary_sources.py')
     targets = [{'home_team': 'Cerezo Osaka', 'away_team': 'FC Tokyo', 'commence_time': '2026-05-30T06:00:00+00:00'}]
     rows = [{'id': 777, 'homeTeam': {'name': 'Cerezo Osaka'}, 'awayTeam': {'name': 'FC Tokyo'}, 'date': '2026-05-30T06:00:00.000Z'}]
-    contexts = module.matched_contexts(rows, targets, 'highlightly')
+    contexts = module.matched_fixtures(rows, targets, 'highlightly')
     assert len(contexts) == 1
     assert contexts[0]['provider'] == 'highlightly'
+    assert contexts[0]['sporting_context_verified'] is False
     assert contexts[0]['match_key'] == 'soccer|cerezo osaka|fc tokyo|2026-05-30'

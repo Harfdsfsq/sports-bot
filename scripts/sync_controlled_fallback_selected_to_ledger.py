@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Repair publication ledger sync for controlled-fallback selected rows.
 
 `sync_publication_ledger` already normalizes/merges bet rows, but its generic
@@ -9,14 +7,16 @@ pick, this helper explicitly feeds those selected rows through the same semantic
 ledger normalizer so settlement, daily reports and duplicate policy see the pick.
 """
 
+from __future__ import annotations
+
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.services.legacy_fallback_publication_evidence import aware_timestamp, confirmed_selected_rows
 from scripts import sync_publication_ledger as ledger
 
-UTC = timezone.utc
 ROOT = Path(".").resolve()
 EXPORT_DIR = ROOT / ".data" / "exports"
 REPORT_PATH = EXPORT_DIR / "latest-controlled-fallback-selected-ledger-sync.json"
@@ -37,42 +37,25 @@ def _write_json(path: Path, payload: Any) -> None:
 
 
 def selected_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    selected = payload.get("selected")
-    if isinstance(selected, dict):
-        rows.append(dict(selected))
-    selected_all = payload.get("selected_all")
-    if isinstance(selected_all, list):
-        for item in selected_all:
-            if isinstance(item, dict):
-                rows.append(dict(item))
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        if not row:
-            continue
-        row["telegram_sent"] = True
-        row["published"] = True
-        row.setdefault("status", "pending")
-        row.setdefault("publication_lifecycle_status", "telegram_sent")
-        row.setdefault("publication_lifecycle_stage", "telegram_sent")
-        row.setdefault("source", "controlled_fallback")
-        row.setdefault("ledger_source_file", "latest-controlled-fallback-report.json:selected")
-        row.setdefault("published_at_utc", payload.get("created_at") or payload.get("created_at_utc") or datetime.now(UTC).isoformat())
-        out.append(row)
-    return out
+    return confirmed_selected_rows(payload)
 
 
 def main() -> int:
     fallback = _load_json(EXPORT_DIR / "latest-controlled-fallback-report.json", {})
-    if not isinstance(fallback, dict) or not fallback.get("published"):
-        report = {"status": "skipped", "reason": "no_published_controlled_fallback", "created_at_utc": datetime.now(UTC).isoformat()}
+    selected = selected_rows(fallback) if isinstance(fallback, dict) else []
+    if not selected:
+        report: dict[str, Any] = {"status": "skipped", "reason": "no_confirmed_controlled_fallback_rows", "created_at_utc": datetime.now(UTC).isoformat()}
         _write_json(REPORT_PATH, report)
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
-    selected = selected_rows(fallback)
     existing = ledger.iter_jsonl(ledger.PUBLISHED_JSONL) + ledger.iter_jsonl(ledger.SETTLED_JSONL)
-    existing.extend([x for x in _load_json(EXPORT_DIR / "latest-picks.json", []) if isinstance(x, dict)])
+    # Do not silently rewrite ambiguous durable historical records or normalize
+    # diagnostic exports into bets. Retain all original files for manual audit.
+    if any(not (ledger.is_sent(row) and aware_timestamp(row.get("published_at_utc") or row.get("sent_at") or row.get("published_at"))) for row in existing):
+        _write_json(REPORT_PATH, {"status": "skipped", "reason": "existing_ledger_requires_audit",
+                                  "created_at_utc": datetime.now(UTC).isoformat()})
+        return 0
     rows = [ledger.normalize_bet(row) for row in selected]
     merged, stats = ledger.merge_by_key(existing, rows)
     pending, pending_stats = ledger.merge_by_key([], [row for row in merged if ledger.is_pending(row)])

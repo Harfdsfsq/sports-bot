@@ -8,6 +8,14 @@ from app.services.goal_research import GoalHistory, result_row, normalize_result
 NOW = datetime(2026, 10, 18, 10, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def isolate_recovery_budgets(monkeypatch):
+    # Workflow settings must not change the default contract of fake-client tests.
+    # Tests for configured budgets set their intended value explicitly below.
+    monkeypatch.delenv('DAILY_RESULT_DETAIL_REQUESTS_PER_RUN', raising=False)
+    monkeypatch.delenv('DAILY_RESULT_BACKFILL_DATES_PER_RUN', raising=False)
+
+
 @pytest.mark.parametrize('case', ['alias', 'shift', 'conflict', 'ambiguous', 'exact_conflict', 'exact_consistent', 'exact_disagrees', 'wrong_squad', 'wrong_time'])
 def test_result_recovery_requires_unique_safe_identity(tmp_path,case):
     h=GoalHistory(tmp_path/'history.json');kickoff=NOW-timedelta(days=1)
@@ -30,7 +38,10 @@ def test_result_recovery_requires_unique_safe_identity(tmp_path,case):
     else:assert summary['overdue_reasons'] and 'total' not in f
 
 
-def test_result_backfill_is_bounded_and_keeps_conflicts_quarantined(tmp_path,monkeypatch):
+@pytest.mark.parametrize('configured,expected', [(None,2), ('4',4), ('99',4), ('0',0)])
+def test_result_backfill_is_bounded_and_keeps_conflicts_quarantined(tmp_path,monkeypatch,configured,expected):
+    if configured is not None:
+        monkeypatch.setenv('DAILY_RESULT_BACKFILL_DATES_PER_RUN', configured)
     import asyncio
     from app.services.settlement import SettlementService
     h=GoalHistory(tmp_path/'history.json')
@@ -44,10 +55,10 @@ def test_result_backfill_is_bounded_and_keeps_conflicts_quarantined(tmp_path,mon
         return []
     monkeypatch.setattr(SettlementService,'_fetch_sstats_rows',fetch)
     settings=SimpleNamespace(sstats_api_key='fake')
-    assert len(asyncio.run(h.refresh_overdue_results(settings,NOW))['dates'])==2
-    assert len(asyncio.run(h.refresh_overdue_results(settings,NOW))['dates'])==2
+    assert len(asyncio.run(h.refresh_overdue_results(settings,NOW))['dates'])==expected
+    assert len(asyncio.run(h.refresh_overdue_results(settings,NOW))['dates'])==min(expected,4-expected)
     assert len(asyncio.run(h.refresh_overdue_results(settings,NOW))['dates'])==0
-    assert len(calls)==4 and all(a==b and cap==3 for a,b,cap in calls)
+    assert len(calls)==(4 if expected else 0) and all(a==b and cap==3 for a,b,cap in calls)
     assert all(f['status']=='pending' for f in h.data['forecasts'].values())
 
 
@@ -261,11 +272,14 @@ def test_football_data_recovers_result_without_sstats_key(tmp_path,monkeypatch):
     assert asyncio.run(h.refresh_overdue_results(SimpleNamespace(football_data_api_key='fake'),NOW))['alternative']['requests']==0
 
 
-def test_addressed_recovery_limits_requests_and_checks_returned_identity(tmp_path,monkeypatch):
+@pytest.mark.parametrize('configured,expected', [(None,3), ('12',12), ('99',12), ('0',0)])
+def test_addressed_recovery_limits_requests_and_checks_returned_identity(tmp_path,monkeypatch,configured,expected):
+    if configured is not None:
+        monkeypatch.setenv('DAILY_RESULT_DETAIL_REQUESTS_PER_RUN', configured)
     import asyncio
     from app.services.research_result_recovery import recover_alternative_results
     h=GoalHistory(tmp_path/'history.json')
-    for i in range(1,6):
+    for i in range(1,16):
         f=recovery_forecast(NOW-timedelta(days=i));f.update(source_ids={'sstats':str(i)},competition_name='Germany - Bundesliga');h.data['forecasts'][str(i)]=f
     def responder(url,kwargs):
         if '/Games/' in url:
@@ -276,9 +290,9 @@ def test_addressed_recovery_limits_requests_and_checks_returned_identity(tmp_pat
         return {'matches':[]} if 'football-data' in url else []
     calls=install_recovery_client(monkeypatch,responder)
     s=asyncio.run(recover_alternative_results(h,SimpleNamespace(sstats_api_key='fake',football_data_api_key='fake'),NOW))
-    assert len(calls)==s['requests']==6
+    assert len(calls)==s['requests']==expected+3
     assert s['added']==0 and h.data['results']=={}
-    assert sum('/Games/' in url for url,_ in calls)==3
+    assert sum('/Games/' in url for url,_ in calls)==expected
     assert sum('football-data' in url for url,_ in calls)==2
     assert sum('openligadb' in url for url,_ in calls)==1
     assert all(f['status']=='pending' for f in h.data['forecasts'].values())
@@ -420,3 +434,115 @@ def test_sstats_finished_extended_status_requires_regulation_score(status):
     assert (r['hg'],r['ag'])==(1,1)
     row['homeFTResult']=None
     assert normalize_result('sstats',row) is None
+
+
+def test_recent_filtered_result_gets_one_existing_sstats_slot(tmp_path, monkeypatch):
+    import asyncio
+
+    from app.services.research_result_recovery import recover_alternative_results
+
+    monkeypatch.setenv("DAILY_RESULT_DETAIL_REQUESTS_PER_RUN", "2")
+    history = GoalHistory(tmp_path / "history.json")
+    recent = recovery_forecast(NOW - timedelta(hours=4))
+    recent.update(id="chosen", source_ids={"sstats": "90"})
+    history.data["priced_totals_trials"] = [recent]
+    history.data["totals_loss_review"] = {
+        "decisions": {"chosen": {**recent, "pick": {"reason": "selected"}}}
+    }
+    for index in (1, 2):
+        old = recovery_forecast(NOW - timedelta(days=index))
+        old["source_ids"] = {"sstats": str(index)}
+        history.data["forecasts"][str(index)] = old
+    calls = install_recovery_client(monkeypatch, lambda url, kwargs: {})
+    result = asyncio.run(recover_alternative_results(
+        history, SimpleNamespace(sstats_api_key="fake", enable_openligadb_context=False), NOW,
+    ))
+    assert result["requests"] == 2 and result["priority_sstats_targets"] == 1
+    assert [url.rsplit("/", 1)[1] for url, _ in calls] == ["90", "1"]
+    assert result["added"] == 0
+    assert recent["status"] == "pending"
+
+
+def _archived_sstats_result(history, forecast, kickoff, sid="42"):
+    result = result_row("sstats:1", forecast["home"], forecast["away"], kickoff.isoformat(), 2, 1, "sstats", sid)
+    result["observed_at"] = (kickoff + timedelta(hours=3)).isoformat()
+    history.data["results"][result["id"]] = result
+    history.data["fixture_ids"]["sstats:" + sid] = {
+        "league": "sstats:1",
+        "home": result["home"],
+        "away": result["away"],
+        "kickoff": result["kickoff"],
+    }
+    return result
+
+
+def test_archived_other_kickoff_skips_only_same_provider_detail(tmp_path, monkeypatch):
+    import asyncio
+    import copy
+
+    from app.services.research_result_recovery import recover_alternative_results
+
+    monkeypatch.setenv("DAILY_RESULT_DETAIL_REQUESTS_PER_RUN", "3")
+    history = GoalHistory(tmp_path / "history.json")
+    original = recovery_forecast(NOW - timedelta(days=4))
+    original["source_ids"] = {"sstats": "42"}
+    history.data["forecasts"]["old"] = original
+    _archived_sstats_result(history, original, NOW - timedelta(days=3))
+    before = copy.deepcopy(original)
+    other = recovery_forecast(NOW - timedelta(days=2))
+    other["source_ids"] = {"sstats": "43"}
+    history.data["forecasts"]["other"] = other
+
+    calls = install_recovery_client(monkeypatch, lambda *_: {"matches": []})
+    summary = asyncio.run(recover_alternative_results(
+        history, SimpleNamespace(sstats_api_key="fake", football_data_api_key="fake", enable_openligadb_context=False), NOW,
+    ))
+    assert summary["sstats_detail_archived_other_kickoff_rows"] == 1
+    assert summary["sstats_detail_archived_other_kickoff_ids_skipped"] == 1
+    assert [url for url, _ in calls if "/Games/" in url] == ["https://api.sstats.net/Games/43"]
+    assert any("football-data" in url and kwargs["params"]["dateFrom"] == original["kickoff"][:10] for url, kwargs in calls)
+    assert original == before
+    assert history.run_research([], NOW)["resolved"] == 0
+    assert original["status"] == "pending" and "total" not in original
+
+
+@pytest.mark.parametrize("reason", ["different_team", "conflict", "two_results", "binding_mismatch", "unobserved", "future_observation"])
+def test_archived_kickoff_filter_does_not_skip_unverified_identity(tmp_path, reason):
+    from app.services.research_result_recovery import archived_sstats_kickoff_mismatches
+
+    history = GoalHistory(tmp_path / "history.json")
+    original = recovery_forecast(NOW - timedelta(days=4))
+    original["source_ids"] = {"sstats": "42"}
+    result = _archived_sstats_result(history, original, NOW - timedelta(days=3))
+    if reason == "different_team":
+        original["home"] = "home u19"
+    elif reason == "conflict":
+        result["conflict"] = True
+    elif reason == "two_results":
+        history.data["results"]["duplicate"] = {**result, "id": "duplicate"}
+    elif reason == "binding_mismatch":
+        history.data["fixture_ids"]["sstats:42"]["kickoff"] = original["kickoff"]
+    elif reason == "unobserved":
+        result.pop("observed_at")
+    elif reason == "future_observation":
+        result["observed_at"] = (NOW + timedelta(hours=1)).isoformat()
+    assert archived_sstats_kickoff_mismatches(history, {"42": [original]}, NOW) == {}
+
+
+def test_current_kickoff_remains_eligible_when_old_forecast_has_same_id(tmp_path, monkeypatch):
+    import asyncio
+
+    from app.services.research_result_recovery import recover_alternative_results
+
+    h = GoalHistory(tmp_path / "history.json")
+    older = recovery_forecast(NOW - timedelta(days=4))
+    current = recovery_forecast(NOW - timedelta(days=3))
+    older["source_ids"] = current["source_ids"] = {"sstats": "42"}
+    h.data["forecasts"] = {"old": older, "current": current}
+    _archived_sstats_result(h, older, NOW - timedelta(days=3))
+    calls = install_recovery_client(monkeypatch, lambda *_: {})
+    summary = asyncio.run(recover_alternative_results(h, SimpleNamespace(sstats_api_key="fake", enable_openligadb_context=False), NOW))
+    assert summary["sstats_detail_archived_other_kickoff_rows"] == 1
+    assert summary["sstats_detail_archived_other_kickoff_ids_skipped"] == 0
+    assert len(calls) == 1 and calls[0][0].endswith("/42")
+    assert older["status"] == current["status"] == "pending"

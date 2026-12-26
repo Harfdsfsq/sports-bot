@@ -36,7 +36,7 @@ def _allowed() -> set[str]:
 
 
 def _min_odds_sources() -> int:
-    return max(1, _to_int(os.getenv('PUBLICATION_MIN_ODDS_SOURCES') or os.getenv('TELEGRAM_MAIN_PICK_MIN_ODDS_SOURCES') or '1', 1))
+    return max(2, _to_int(os.getenv('PUBLICATION_MIN_ODDS_SOURCES') or os.getenv('TELEGRAM_MAIN_PICK_MIN_ODDS_SOURCES') or '2', 2))
 
 
 def _write(event: dict[str, Any]) -> None:
@@ -165,11 +165,10 @@ def _reject_reason(candidate: Any) -> str | None:
         return 'missing_market_family'
     if family not in _allowed():
         return f'blocked_market_family:{family};allowed={"/".join(sorted(_allowed()))}'
-    if _truthy(os.getenv('PUBLICATION_REQUIRE_MIN_ODDS_SOURCES'), True):
-        count, basis = _odds_source_count(candidate)
-        required = _min_odds_sources()
-        if count < required:
-            return f'insufficient_publication_odds_sources:{count}<{required};basis={basis}'
+    count, basis = _odds_source_count(candidate)
+    required = _min_odds_sources()
+    if count < required:
+        return f'insufficient_publication_odds_sources:{count}<{required};basis={basis}'
     return None
 
 
@@ -206,10 +205,10 @@ def _install_env() -> None:
         'PUBLICATION_REQUIRE_MIN_ODDS_SOURCES': 'true',
         'PUBLICATION_MIN_ODDS_SOURCES': str(_min_odds_sources()),
         'TELEGRAM_MAIN_PICK_MIN_ODDS_SOURCES': str(_min_odds_sources()),
-        'PUBLISH_ALLOW_B_TIER': 'true',
+        'PUBLISH_ALLOW_B_TIER': 'false',
         'PUBLISH_COVERAGE_TIER_MODE': 'hybrid',
-        'CONTROLLED_FALLBACK_TELEGRAM_ALLOW_TIER_B': 'true',
-        'CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM': 'false',
+        'CONTROLLED_FALLBACK_TELEGRAM_ALLOW_TIER_B': 'false',
+        'CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM': 'true',
         'H2H_PUBLICATION_ENABLED': 'false',
         'BTTS_PUBLICATION_ENABLED': 'false',
         'DNB_PUBLICATION_ENABLED': 'false',
@@ -248,8 +247,8 @@ def _patch_candidate_factory() -> None:
             _write({'candidate_factory_filter': True, 'before': len(candidates or []), 'after': len(kept or []), 'blocked': blocked[:25]})
         return kept, rejections, debug
 
-    CandidateFactory.build_candidates = build_candidates_patched
-    CandidateFactory._harizon_market_family_publication_guard = True
+    CandidateFactory.build_candidates = build_candidates_patched  # type: ignore[method-assign]
+    CandidateFactory._harizon_market_family_publication_guard = True  # type: ignore[attr-defined]
     _write({'candidate_factory_patch': 'installed'})
 
 
@@ -271,8 +270,8 @@ def _patch_telegram_publisher() -> None:
             return 0, []
         return await original_publish(self, kept, bankroll_summary=bankroll_summary)
 
-    TelegramPublisher.publish = publish_patched
-    TelegramPublisher._harizon_market_family_publication_guard = True
+    TelegramPublisher.publish = publish_patched  # type: ignore[method-assign]
+    TelegramPublisher._harizon_market_family_publication_guard = True  # type: ignore[attr-defined]
     _write({'telegram_publisher_patch': 'installed'})
 
 
@@ -288,7 +287,7 @@ def _text_block_reasons(text: str) -> list[str]:
     if not _is_pick_text(text):
         return []
     low = str(text or '').lower()
-    reasons: list[str] = []
+    reasons: list[str] = ['legacy_pick_text_not_publication_evidence']
     has_allowed_market = bool(re.search(r'🎯\s*ставка:\s*(?:тотал|фора|handicap|spread)', low, re.I))
     if not has_allowed_market:
         reasons.append('telegram_market_not_totals_or_spreads')
@@ -314,8 +313,8 @@ def _text_block_reasons(text: str) -> list[str]:
 def _fake_response(url: Any, reasons: list[str] | None = None):
     try:
         import httpx
-        payload = {'ok': True, 'result': {'message_id': 0, 'date': 0, 'text': 'blocked_by_market_family_publication_guard', 'blocked_by_market_family_publication_guard': True, 'reasons': reasons or []}}
-        return httpx.Response(200, json=payload, request=httpx.Request('POST', str(url or 'https://api.telegram.org/bot/sendMessage')))
+        payload = {'ok': False, 'error_code': 403, 'description': 'blocked_by_market_family_publication_guard', 'reasons': reasons or []}
+        return httpx.Response(403, json=payload, request=httpx.Request('POST', str(url or 'https://api.telegram.org/bot/sendMessage')))
     except Exception:
         return None
 
@@ -341,12 +340,13 @@ def _patch_httpx() -> None:
             if reasons:
                 _write({'httpx_text_block': True, 'reasons': reasons, 'text_preview': text[:1400]})
                 fake = _fake_response(url, reasons)
-                if fake is not None:
-                    return fake
+                if fake is None:
+                    raise RuntimeError('Legacy forecast delivery blocked')
+                return fake
         return await original_post(self, url, *args, **kwargs)
 
-    httpx.AsyncClient.post = post_patched
-    httpx.AsyncClient._harizon_market_family_publication_guard = True
+    httpx.AsyncClient.post = post_patched  # type: ignore[method-assign]
+    httpx.AsyncClient._harizon_market_family_publication_guard = True  # type: ignore[attr-defined]
     _write({'httpx_patch': 'installed'})
 
 
@@ -371,12 +371,12 @@ def _patch_requests() -> None:
             if reasons:
                 _write({'requests_text_block': True, 'reasons': reasons, 'text_preview': text[:1400]})
                 class _Response:
-                    status_code = 200
-                    text = '{"ok":true,"result":{"blocked_by_market_family_publication_guard":true}}'
+                    status_code = 403
+                    text = '{"ok":false,"error_code":403,"description":"blocked_by_market_family_publication_guard"}'
                     def json(self):
-                        return {'ok': True, 'result': {'blocked_by_market_family_publication_guard': True, 'reasons': reasons}}
+                        return {'ok': False, 'error_code': 403, 'description': 'blocked_by_market_family_publication_guard', 'reasons': reasons}
                     def raise_for_status(self):
-                        return None
+                        raise requests.HTTPError('Legacy forecast delivery blocked')
                 return _Response()
         return original_post(url, *args, **kwargs)
 

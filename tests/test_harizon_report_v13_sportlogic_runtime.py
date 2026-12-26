@@ -48,11 +48,9 @@ def test_repairs_false_sportlogic_disabled_line(tmp_path: Path, monkeypatch) -> 
     )
     repaired = report._repair_sportlogic_runtime_line(text)
 
-    assert "SportLogic: enabled_runtime" in repaired
-    assert "запросы 3" in repaired
-    assert "rows 50" in repaired
-    assert "current fixtures 0" in repaired
-    assert "active_odds_stale_only_no_current_fixture" in repaired
+    assert "SportLogic: retired_provider" in repaired
+    assert "запросы 0" in repaired
+    assert "offers 0" in repaired
 
 
 def test_does_not_use_stale_sportlogic_artifact(tmp_path: Path, monkeypatch) -> None:
@@ -69,12 +67,10 @@ def test_does_not_use_stale_sportlogic_artifact(tmp_path: Path, monkeypatch) -> 
     )
     text = "• SportLogic: disabled_by_env; запросы 0.\n"
 
-    assert report._repair_sportlogic_runtime_line(text) == text
+    assert "SportLogic: retired_provider" in report._repair_sportlogic_runtime_line(text)
 
 
-def test_uses_current_report_payload_before_stale_probe(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_uses_current_report_payload_before_stale_probe(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(report, "EXPORT", tmp_path)
     (tmp_path / "latest-sportlogic-coverage-probe.json").write_text(
         json.dumps(
@@ -105,16 +101,12 @@ def test_uses_current_report_payload_before_stale_probe(
 
     repaired = report._repair_sportlogic_runtime_line(text, payload)
 
-    assert "SportLogic: enabled_runtime" in repaired
-    assert "запросы 5" in repaired
-    assert "rows 100" in repaired
-    assert "current fixtures 100" in repaired
-    assert "active_odds_stale_only_no_current_fixture" in repaired
+    assert "SportLogic: retired_provider" in repaired
+    assert "запросы 0" in repaired
+    assert "offers 0" in repaired
 
 
-def test_current_report_uses_fresh_probe_after_nested_stale_sportlogic_sample(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_current_report_uses_fresh_probe_after_nested_stale_sportlogic_sample(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(report, "EXPORT", tmp_path)
     (tmp_path / "latest-sportlogic-coverage-probe.json").write_text(
         json.dumps(
@@ -167,8 +159,6 @@ def test_current_report_uses_fresh_probe_after_nested_stale_sportlogic_sample(
 
     repaired = report._repair_sportlogic_runtime_line(text, payload)
 
-    assert "SportLogic: enabled_runtime" in repaired
-    assert "запросы 3" in repaired
-    assert "rows 50" in repaired
-    assert "current fixtures 0" in repaired
-    assert "active_odds_stale_only_no_current_fixture" in repaired
+    assert "SportLogic: retired_provider" in repaired
+    assert "запросы 0" in repaired
+    assert "offers 0" in repaired

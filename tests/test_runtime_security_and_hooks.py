@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -48,8 +47,16 @@ def test_runtime_hook_async_main_runs_inside_existing_event_loop(tmp_path, monke
     assert marker.read_text(encoding="utf-8") == "ok"
 
 
-def test_sportlogic_next_cursor_supports_common_envelopes():
-    assert SportLogicProvider._next_cursor({"next_cursor": "abc"}) == "abc"
-    assert SportLogicProvider._next_cursor({"meta": {"nextCursor": "def"}}) == "def"
-    assert SportLogicProvider._next_cursor({"pagination": {"cursor": "ghi"}}) == "ghi"
-    assert SportLogicProvider._next_cursor({"data": []}) is None
+def test_retired_sportlogic_cannot_expose_paginated_fixtures(monkeypatch):
+    import httpx
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("retired provider must not fetch pages")
+
+    monkeypatch.setattr(httpx.Client, "send", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    monkeypatch.setenv("SPORTLOGIC_API_KEY", "test-key")
+    provider = SportLogicProvider()
+    assert provider.get_fixtures("2026-05-28") == []
+    assert provider.get_fixtures() == []
+    assert provider._stats("matches")["requests"] == 0
