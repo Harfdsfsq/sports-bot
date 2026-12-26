@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import re
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,35 +20,24 @@ def _load(path: Path, default: Any = None) -> Any:
 
 
 def _repair_sportlogic_runtime_line(text: str, payload: dict[str, Any] | None = None) -> str:
-    payload = payload or {}
-    current = (payload.get("api") or {}).get("sportlogic") or {}
-    probe = _load(EXPORT / "latest-sportlogic-coverage-probe.json", {})
-    debug = _load(EXPORT / "latest-sportlogic-debug.json", {})
-    stamp = probe.get("created_at_utc")
-    try:
-        at = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
-        fresh = at.tzinfo is not None and timedelta(0) <= datetime.now(UTC) - at <= timedelta(hours=2)
-    except (ValueError, TypeError):
-        fresh = False
-    if current and not current.get("stale_sample"):
-        stats = current
-        rows = stats.get("fixtures", 0)
-        fixtures = rows
-    elif fresh:
-        stats = {**(debug.get("stats") or {}), **probe}
-        rows = stats.get("active_odds_rows_seen", stats.get("fixtures_fetched", 0))
-        fixtures = stats.get("current_games", 0)
-    else:
-        return text
-    if not stats.get("requests"):
-        return text
-    line = (
-        f"• SportLogic: enabled_runtime; запросы {stats.get('requests', 0)}; "
-        f"rows {rows}; current fixtures {fixtures}; "
-        f"matched {stats.get('matched', stats.get('matched_games', 0))}; "
-        f"diag {stats.get('diagnosis', '')}."
+    # The adapter is retired. Old probes remain historical evidence only.
+    if payload is not None:
+        payload.setdefault("api", {})["sportlogic"] = {
+            "enabled": False,
+            "requests": 0,
+            "fixtures": 0,
+            "odds_requests": 0,
+            "matched": 0,
+            "offers": 0,
+            "errors": 0,
+            "diagnosis": "retired_provider",
+        }
+    return re.sub(
+        r"^• SportLogic:.*$",
+        "• SportLogic: retired_provider; запросы 0; offers 0.",
+        text,
+        flags=re.MULTILINE | re.IGNORECASE,
     )
-    return re.sub(r"^• SportLogic:.*$", lambda _: line, text, flags=re.MULTILINE)
 
 
 def _load_v5() -> Any:
@@ -109,13 +96,13 @@ def main() -> int:
     try:
         from scripts.harizon_report_runtime_repairs import patch
 
-        payload, text = patch(payload, text)
+        payload, text = patch(payload, text, export=EXPORT)
     except Exception:
         pass
     text = _repair_sportlogic_runtime_line(text, payload)
     payload["telegram_sent"] = False
     _write(payload, text)
-    if os.getenv("TELEGRAM_CHAT_ID") and (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")):
+    if v5.report_delivery_allowed():
         payload["telegram_sent"] = bool(v5.send_telegram(text))
         _write(payload, text)
     else:

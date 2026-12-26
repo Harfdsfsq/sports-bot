@@ -159,9 +159,28 @@ def _best_non_line_reject_reason(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _apply_controlled_fallback_pool_status(payload: dict[str, Any]) -> None:
+    from scripts.harizon_report_runtime_repairs import scoped_read
+
+    report = scoped_read(EXPORT_DIR, "latest-controlled-fallback-report.json", payload)
+    if report is None or not isinstance(report.get("pool_counts"), dict):
+        return
+    counts = {
+        str(key): value for key, value in report["pool_counts"].items()
+        if type(value) is int and value > 0
+        and str(key).endswith(("_not_in_day_inventory", "_stale_or_outside_window", "_stale_payload"))
+    }
+    diagnostics = payload.setdefault("diagnostics", {})
+    diagnostics["controlled_fallback_pool_filter_counts"] = counts
+    diagnostics["controlled_fallback_pool_empty_before_evaluation"] = bool(
+        counts and report.get("candidates_seen") == 0 and report.get("evaluated") == []
+    )
+
+
 def build_payload() -> dict[str, Any]:
     payload = _base_build_payload()
     _normalize_runtime_patched_sstats(payload)
+    _apply_controlled_fallback_pool_status(payload)
     plan = _load_json(PROGRESSIVE_PLAN)
     daily_plan = _load_json(DAILY_COVERAGE_PLAN)
     payload["version"] = "harizon-telegram-report-v8-bookmaker-mapping-guard"
@@ -448,6 +467,9 @@ def render(payload: dict[str, Any]) -> str:
     elif runtime_failed:
         status_line = "🔴 Прогнозный прогон не завершился: ниже post-run диагностика по сохранённым артефактам."
         top_reason = f"runtime failed: run-once завершился status {runtime_status_raw}"
+    elif diag.get("controlled_fallback_pool_empty_before_evaluation") is True:
+        status_line = "🟡 Прогнозов нет: кандидаты отфильтрованы до fallback; качество не проверялось в fallback."
+        top_reason = "candidates_filtered_before_fallback"
     elif timing_deferred_total > 0 and raw_top_reason.lower() in {"", "no viable controlled fallback", "no_viable_controlled_fallback", "none"}:
         status_line = "🟡 Прогнозов нет: есть кандидаты, но timing guard отложил их до финального run."
     else:
@@ -621,8 +643,21 @@ def render(payload: dict[str, Any]) -> str:
         "",
         "📌 Что это значит",
     ])
+    filters = diag.get("controlled_fallback_pool_filter_counts")
+    if isinstance(filters, dict) and filters:
+        lines.append("• Controlled fallback pool filter (строки, не уникальные матчи):")
+        for key, value in sorted(filters.items()):
+            if str(key).endswith("_not_in_day_inventory"):
+                label = "кандидат не входит в frozen day inventory"
+            elif str(key).endswith("_stale_or_outside_window"):
+                label = "кандидат вне допустимого времени"
+            else:
+                label = "устаревший входной артефакт"
+            lines.append(f"  {key}: {value}; {label}.")
     if published:
         lines.append("• Прогноз реально опубликован; отчёт выше показывает, через какой контракт он прошёл.")
+    elif diag.get("controlled_fallback_pool_empty_before_evaluation") is True:
+        lines.append("• Fallback не дошёл до проверки качества; фильтры выше показывают причину.")
     elif timing_deferred_total > 0 and raw_top_reason.lower() in {"", "no viable controlled fallback", "no_viable_controlled_fallback", "none"}:
         lines.append(f"• Есть кандидаты, но timing guard отложил {timing_deferred_total} до финального регулярного run перед стартом. Сейчас публикацию не форсируем.")
     elif _as_int(price_guard.get('removed_total')) > 0 and _as_int(funnel.get('fallback_candidates_seen')) == 0:
