@@ -1089,7 +1089,12 @@ class DailyQualityRunner(PredictionRunner):
             summary["daily_quality"]["identity_review_pairs"] = len(reviews)
             write_json(
                 ".data/exports/latest-coverage-identity-review.json",
-                {"created_at_utc": self.registry.now.isoformat(), "automatic_merge": False, "pairs": reviews},
+                {
+                    "created_at_utc": self.registry.now.isoformat(),
+                    "automatic_merge": False,
+                    "pairs": reviews,
+                    "shared_provider_ids": self.registry.shared_provider_id_review(),
+                },
             )
             write_json(".data/exports/latest-run-summary.json", summary)
             return summary

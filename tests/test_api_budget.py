@@ -395,4 +395,5 @@ def test_report_explains_daily_cap_and_recovered_inventory():
     assert 'Подходящих прогнозов не отправлено' not in report
     assert 'Банк: 999.38' in report and 'открытый риск: 12.50' in report
     assert '316/300' not in report and '6/5' not in report
-    assert '16 дополнительных матчей' in report
+    assert '16 дополнительных карточек' in report
+    assert 'цель 300 достигнута' not in report

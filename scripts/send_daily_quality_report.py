@@ -91,7 +91,7 @@ def render(summary):
         ),
         "",
         "📦 Дневной инвентарь — " + str(summary.get("current_time_local", "")[:10]),
-        f"Собрано {c.get('inventory', 0)} матчей при цели 300. Каждый матч имеет постоянную привязку к командам и времени начала.",
+        f"Собрано {c.get('inventory', 0)} карточек при цели 300 матчей. Карточка привязана к командам и времени начала.",
         f"Данные получены за день: линия {c.get('collected_line', 0)}, контекст {c.get('collected_context', 0)}, оба вида {c.get('collected_ready', 0)}.",
         f"Предстоящие матчи с данными: {c.get('future_ready', 0)}/{c.get('future_matches', 0)}; линия {c.get('future_line', 0)}, контекст {c.get('future_context', 0)}.",
         f"Ближайшее окно: два букмекера на одной линии {c.get('near_two_book_lines', 0)}, два контекстных источника {c.get('near_two_context_sources', 0)}, оба условия {c.get('near_two_book_and_context', 0)}.",
@@ -124,6 +124,16 @@ def render(summary):
         f"Рассчитано вариантов ставок: {summary.get('candidates_model_evaluated', 'нет счётчика')}. После первичной проверки вероятности и ценности: {summary.get('candidates_before_quality', 0)}.",
         f"Кандидатов до качества: {summary.get('candidates_before_quality', 0)}; после качества: {summary.get('candidates_raw', 0)}; выбрано: {len(daily.get('selected') or [])}.",
     ]
+    if c.get("inventory_shared_provider_id_cards", 0):
+        position = next(i for i, line in enumerate(lines) if line.startswith("Данные получены за день:"))
+        lines.insert(
+            position,
+            f"⚠️ Повторные ID источников: {c['inventory_shared_provider_id_cards']} карточек "
+            f"в {c['shared_provider_id_groups']} группах требуют сверки; "
+            "число карточек не подтверждает число разных матчей.",
+        )
+    if c.get("near_shared_provider_id_cards", 0):
+        lines.append(f"⚠️ В ближайшем окне {c['near_shared_provider_id_cards']} карточек с общими ID источников.")
     if "near_coverage_status" in c:
         lines.append(
             f"Покрытие ближайшего окна: {c.get('near_ready_pct') if c.get('near_ready_pct') is not None else 'нет матчей'}%; цель 95%, минимум 90%. До 95% не хватает {c.get('near_missing_to_95', 0)} матчей."
@@ -161,7 +171,7 @@ def render(summary):
         )
     if c.get("inventory", 0) > 300:
         lines.append(
-            f"ℹ️ В реестре сохранены {c['inventory'] - 300} дополнительных матчей после объединения истории; цель 300 достигнута."
+            f"ℹ️ В реестре сохранены {c['inventory'] - 300} дополнительных карточек после объединения истории."
         )
     if daily.get("selected"):
         lines.extend(
