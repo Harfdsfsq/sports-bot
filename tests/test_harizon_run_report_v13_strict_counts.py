@@ -3,40 +3,25 @@ from __future__ import annotations
 import json
 
 
-def test_strict_report_replaces_bookmaker_only_b_cover_count(tmp_path, monkeypatch):
-    from scripts import send_harizon_telegram_run_report_v13 as report
+def test_strict_report_does_not_replace_joint_coverage_with_bookmaker_count():
+    from scripts import send_harizon_telegram_run_report_v8 as report
 
-    monkeypatch.setattr(report, "EXPORT_DIR", tmp_path)
-    (tmp_path / "latest-day-inventory-coverage-truth.json").write_text(
-        json.dumps(
-            {
-                "counts": {
-                    "matches_a_tier_coverage_ready": 13,
-                    "matches_b_tier_watch_ready": 13,
-                    "matches_with_2plus_odds_sources": 17,
-                    "matches_with_2plus_price_confirmations": 156,
-                    "matches_with_2plus_context_sources": 71,
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    text = "\n".join(
-        [
-            "• A-tier strict-ready: 17 | main опубликовано: 0",
-            "• B-tier 2+ line/2+ bookmaker/2+ context coverage: 156 | fallback опубликовано: 0",
-            "• A-cover 2+ odds-source ∩ 2+ букмекера ∩ 2+ контекста: до 17 матчей; B-cover: до 156 матчей.",
-            "• 2+ independent odds-source — A-tier strict metric; для B-tier не обязательный блок.",
-        ]
-    )
-
-    rendered = report._replace_two_plus_contract_text(text)
-
-    assert "A-tier strict-ready: 13" in rendered
-    assert "coverage: 13 | fallback" in rendered
-    assert "B-cover strict intersection: 13 матчей" in rendered
-    assert "для B-tier не обязательный" not in rendered
-    assert "обязателен и для A, и для B" in rendered
+    text = report.render({
+        "funnel": {"published_count": 0, "fallback_published_count": 0},
+        "diagnostics": {
+            "coverage_truth": {"counts": {
+                "matches_total": 300, "matches_with_2plus_price_confirmations": 156,
+                "matches_with_2plus_odds_sources": 17,
+                "matches_with_2plus_context_sources": 71,
+                "matches_ready_for_publish": 13,
+            }},
+            "bookmaker_quorum_normalizer": {"normalized_inventory_2plus_books": 156},
+        },
+    })
+    assert "A/B legacy coverage intersection: 13/300 (4.3%)" in text
+    assert "Ready publish fresh: н/д" in text
+    assert "2+ подтверждения цены: 156/300 (52%)" in text
+    assert "B-tier в активном native-процессе — только наблюдение" in text
 
 
 def test_autonomous_section_uses_persisted_flat_ledgers(tmp_path, monkeypatch):

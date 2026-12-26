@@ -1,9 +1,9 @@
 """HARIZON Telegram run report v8.
 
-Readable bookmaker-quorum report. Publication price contract:
-- selected market side confirmed by 2+ real bookmakers;
-- price-integrity guard stays mandatory;
-- 2+ independent odds sources are an A-tier strict metric, not a B-tier block.
+Legacy diagnostic report. Saved inventory coverage is not publication readiness.
+The strict legacy coverage contract requires independent line sources, price
+confirmations and context sources; only validated runtime candidates can be
+publication-ready. B-tier is observation-only in the active native pipeline.
 """
 
 from __future__ import annotations
@@ -194,10 +194,16 @@ def build_payload() -> dict[str, Any]:
             "publication_scope_widened": False,
         }
     day_summary = _load_json(EXPORT_DIR / "latest-day-inventory-summary.json")
-    truth_counts = day_summary.get("coverage_truth_counts") if isinstance(day_summary.get("coverage_truth_counts"), dict) else {}
     truth_report = _load_json(TRUTH_REPORT)
-    if not truth_counts and isinstance(truth_report.get("counts"), dict):
-        truth_counts = truth_report["counts"]
+    truth_counts = truth_report.get("counts") if isinstance(truth_report.get("counts"), dict) else {}
+    if not truth_counts and isinstance(day_summary.get("coverage_truth_counts"), dict):
+        truth_counts = day_summary["coverage_truth_counts"]
+    if truth_report.get("bookmaker_quorum_normalized") or day_summary.get("bookmaker_quorum_normalizer"):
+        # A retired normalizer can overwrite the strict intersection and readiness.
+        truth_counts = {
+            key: value for key, value in truth_counts.items()
+            if key not in {"matches_ready_for_publish", "matches_ready_for_publish_strict", "matches_strict_ready_already_published"}
+        }
     if truth_counts:
         sources = day_summary.get("sources") if isinstance(day_summary.get("sources"), dict) else {}
         payload.setdefault("diagnostics", {})["coverage_truth"] = {
@@ -215,9 +221,8 @@ def build_payload() -> dict[str, Any]:
     bookmaker_normalizer = _load_json(BOOKMAKER_NORMALIZER_PATH)
     if bookmaker_normalizer:
         payload.setdefault("diagnostics", {})["bookmaker_quorum_normalizer"] = bookmaker_normalizer
-        # Prefer normalized bookmaker-contract counts over legacy independent-source truth.
-        if isinstance(bookmaker_normalizer.get("counts"), dict):
-            payload.setdefault("diagnostics", {}).setdefault("coverage_truth", {})["counts"] = bookmaker_normalizer["counts"]
+        # The retired bookmaker-only normalizer is not a strict source-coverage measurement.
+        # Keep its counts separate; never replace the inventory truth with them.
     timing_guard = _load_json(TIMING_GUARD_PATH)
     if timing_guard:
         payload.setdefault("diagnostics", {})["publication_timing_guard"] = timing_guard
@@ -255,12 +260,24 @@ def build_payload() -> dict[str, Any]:
     return payload
 
 
-def _pct(part: Any, total: Any) -> str:
-    p = _as_int(part)
-    t = _as_int(total)
-    if t <= 0:
-        return "0%"
-    return f"{round(p * 100.0 / t)}%"
+def _count(value: Any, total: int | None = None) -> int | None:
+    # None, zero and excessive/inconsistent counts are distinct observations.
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    if total is not None and value > total:
+        return None
+    return value
+
+
+def _display_count(value: int | None) -> str:
+    return str(value) if value is not None else "н/д"
+
+
+def _ratio(part: int | None, total: int | None) -> str:
+    if part is None or total is None:
+        return "н/д"
+    pct = f"{part * 100.0 / total:.1f}".removesuffix(".0") + "%" if total > 0 else "нет матчей"
+    return f"{part}/{total} ({pct})"
 
 
 def _reason_ru(reason: Any) -> str:
@@ -275,20 +292,13 @@ def _top_reasons(payload: dict[str, Any], limit: int = 8) -> list[str]:
     if not reasons:
         return ["• Нет reject reasons в свежих артефактах."]
     visible: list[dict[str, Any]] = []
-    diagnostic_odds_source_count = 0
     for row in reasons:
         if not isinstance(row, dict):
             continue
-        reason = str(row.get("reason") or "")
         count = _as_int(row.get("count"))
         if count <= 0:
             continue
-        if "odds_sources_below_min" in reason or "odds sources below min" in reason.lower():
-            diagnostic_odds_source_count += count
-            continue
         visible.append(row)
-    if not visible and diagnostic_odds_source_count:
-        visible = [{"reason_ru": "устаревшая диагностика odds-source; проверяй 2+ букмекера/price-integrity", "count": diagnostic_odds_source_count}]
     total = sum(_as_int(row.get("count")) for row in visible if isinstance(row, dict)) or 1
     out: list[str] = []
     for row in visible[:limit]:
@@ -299,8 +309,6 @@ def _top_reasons(payload: dict[str, Any], limit: int = 8) -> list[str]:
             continue
         ru = row.get("reason_ru") or _reason_ru(row.get("reason"))
         out.append(f"• {ru}: {count} ({round(count * 100.0 / total)}%)")
-    if diagnostic_odds_source_count:
-        out.append(f"• Диагностика legacy odds-source: {diagnostic_odds_source_count} — не заменяет обязательные 2+ odds-source")
     return out or ["• Нет reject reasons в свежих артефактах."]
 
 
@@ -322,18 +330,8 @@ def _candidate_lines(payload: dict[str, Any], limit: int = 4) -> list[str]:
             f"EV {ev:+.1f}% | edge {edge:+.1f} п.п. | q {q:.1f}"
         )
         reasons = row.get("reject_reasons") if isinstance(row.get("reject_reasons"), list) else []
-        visible_reasons = []
-        legacy_count = 0
-        for reason in reasons:
-            text = str(reason or "")
-            if "odds_sources_below_min" in text or "odds sources below min" in text.lower():
-                legacy_count += 1
-                continue
-            visible_reasons.append(reason)
-        if visible_reasons:
-            out.append("   • причина: " + ", ".join(_reason_ru(x) for x in visible_reasons[:4]))
-        elif legacy_count:
-            out.append("   • причина: только legacy odds-source диагностика; публикацию решают 2+ odds-source + 2+ букмекера + 2+ контекста + value")
+        if reasons:
+            out.append("   • причина: " + ", ".join(_reason_ru(reason) for reason in reasons[:4]))
         thresholds = metrics.get("proxy_single_source_thresholds") if isinstance(metrics.get("proxy_single_source_thresholds"), dict) else {}
         if thresholds and thresholds.get("applies"):
             out.append(
@@ -374,14 +372,26 @@ def render(payload: dict[str, Any]) -> str:
     provider_routing = diag.get("provider_coverage_routing") if isinstance(diag.get("provider_coverage_routing"), dict) else {}
     window_counts = bookmaker_norm.get("window_counts") if isinstance(bookmaker_norm.get("window_counts"), dict) else {}
 
-    inv_total = _as_int(truth_counts.get("matches_total")) or _as_int(coverage.get("day_inventory_total"))
-    with_odds = _as_int(truth_counts.get("matches_with_odds")) or _as_int(coverage.get("day_inventory_with_odds")) or _as_int(coverage.get("matches_with_offers"))
-    with_context = _as_int(truth_counts.get("matches_with_context")) or _as_int(coverage.get("day_inventory_with_context")) or _as_int(coverage.get("matches_with_context"))
-    price2 = _as_int(truth_counts.get("matches_with_2plus_price_confirmations")) or _as_int(coverage.get("matches_with_2plus_books"))
-    odds_sources2 = _as_int(truth_counts.get("matches_with_2plus_odds_sources"))
-    context2 = _as_int(truth_counts.get("matches_with_2plus_context_sources"))
-    ready_model = _as_int(truth_counts.get("matches_ready_for_model")) or _as_int(coverage.get("ready_for_model"))
-    ready_publish = _as_int(truth_counts.get("matches_ready_for_publish"))
+    inv_total = _count(truth_counts.get("matches_total")) if truth_counts else _count(coverage.get("day_inventory_total"))
+    with_odds = _count(truth_counts.get("matches_with_odds"), inv_total)
+    with_context = _count(truth_counts.get("matches_with_context"), inv_total)
+    price2 = _count(truth_counts.get("matches_with_2plus_price_confirmations"), inv_total)
+    odds_sources2 = _count(truth_counts.get("matches_with_2plus_odds_sources"), inv_total)
+    context2 = _count(truth_counts.get("matches_with_2plus_context_sources"), inv_total)
+    ready_model = _count(truth_counts.get("matches_ready_for_model"), inv_total)
+    # Legacy ready_for_publish is a coverage intersection, not final readiness.
+    joint = _count(truth_counts.get("matches_ready_for_publish"), inv_total)
+    if context2 is not None and with_context is not None and context2 > with_context:
+        context2 = None
+    if odds_sources2 is not None and with_odds is not None and odds_sources2 > with_odds:
+        odds_sources2 = None
+    if joint is not None and (
+        any(value is None for value in (price2, odds_sources2, context2))
+        or any(value is not None and joint > value for value in (price2, odds_sources2, context2))
+    ):
+        joint = None
+    strict_fresh = _count(truth_counts.get("matches_ready_for_publish_strict"), inv_total)
+    already_sent = _count(truth_counts.get("matches_strict_ready_already_published"), inv_total)
     run_matches = _as_int(coverage.get("matches_seen"))
     inv_target = (
         _as_int(inventory_target_expand.get("target"))
@@ -389,7 +399,7 @@ def render(payload: dict[str, Any]) -> str:
         or _as_int(coverage.get("day_inventory_target"))
         or 300
     )
-    target_shortfall = max(0, inv_target - inv_total) if inv_target else 0
+    target_shortfall = max(0, inv_target - inv_total) if inv_total is not None else None
     expand_matches_after = _as_int(inventory_target_expand.get("matches_after"))
     expand_target_shortfall = _as_int(inventory_target_expand.get("target_shortfall"))
     target_status = str(inventory_target_expand.get("status") or "").strip()
@@ -402,10 +412,16 @@ def render(payload: dict[str, Any]) -> str:
         target_note += f"; status {target_status}"
 
     raw_top_reason = str(payload.get("top_reason") or "").strip()
-    if _line_lifecycle_reason(raw_top_reason):
+    if not raw_top_reason or _line_lifecycle_reason(raw_top_reason):
         replacement_reason = _best_non_line_reject_reason(payload)
         if replacement_reason:
             raw_top_reason = replacement_reason
+        elif not raw_top_reason:
+            reasons = payload.get("reasons")
+            if isinstance(reasons, list):
+                raw_top_reason = next(
+                    (str(row["reason"]) for row in reasons if isinstance(row, dict) and row.get("reason")), ""
+                )
     timing_deferred_total = _as_int(timing_guard.get("deferred_total"))
     top_reason = _reason_ru(raw_top_reason)
     waiting_line_next_run = _as_int(line.get("waiting_next_run"))
@@ -445,21 +461,19 @@ def render(payload: dict[str, Any]) -> str:
     combo_text = ", ".join(f"{k}: {v}" for k, v in sorted(combos.items(), key=lambda item: -_as_int(item[1]))[:6]) or "н/д"
 
     raw_books2 = _as_int(bookmaker_norm.get("raw_odds_api_2plus_books")) or _as_int(odds.get("books_2plus"))
-    normalized_books2 = _as_int(bookmaker_norm.get("normalized_inventory_2plus_books")) or price2
-    if normalized_books2 and normalized_books2 != price2:
-        price2 = normalized_books2
+    normalized_books2 = _count(bookmaker_norm.get("normalized_inventory_2plus_books"), inv_total)
     # Always compute the displayed mapping gap from the same raw/normalized values.
     # Older normalizer artifacts can contain raw=0/lost=0, while the API section already knows raw books_2plus.
-    lost_mapping = max(0, raw_books2 - price2) if raw_books2 else _as_int(bookmaker_norm.get("lost_mapping"))
+    lost_mapping = max(0, raw_books2 - normalized_books2) if normalized_books2 is not None else 0
     raw_book_line = None
-    if raw_books2:
-        if price2 > raw_books2:
+    if raw_books2 and normalized_books2 is not None:
+        if normalized_books2 > raw_books2:
             raw_book_line = (
                 f"• Raw 2+ букмекера odds-api.io current snapshot: {raw_books2} | "
-                f"normalized cumulative inventory: {price2}."
+                f"normalized cumulative inventory: {normalized_books2}."
             )
         else:
-            raw_book_line = f"• Raw 2+ букмекера odds-api.io: {raw_books2} | normalized inventory: {price2} | mapping gap: {lost_mapping}"
+            raw_book_line = f"• Raw 2+ букмекера odds-api.io: {raw_books2} | normalized inventory: {normalized_books2} | mapping gap: {lost_mapping}"
     backfill_line = None
     if bookmaker_backfill:
         backfill_line = (
@@ -505,7 +519,7 @@ def render(payload: dict[str, Any]) -> str:
         f"• Главная причина: {top_reason}",
         "",
         "📦 Инвентарь и покрытие",
-        f"• Инвентарь дня: собрано {inv_total}/{inv_target} матчей (цель: 300 лучших, добор каждый run{target_note}). Runtime rows processed: {run_matches} (это не размер inventory).",
+        f"• Инвентарь дня: собрано {_display_count(inv_total)}/{inv_target} матчей (цель: 300 лучших, добор каждый run{target_note}). Runtime rows processed: {run_matches} (это не размер inventory).",
     ]
     provider_targets = _as_int(provider_routing.get("provider_targets"))
     if provider_targets:
@@ -517,8 +531,8 @@ def render(payload: dict[str, Any]) -> str:
             "Очередь сбора не расширяет публикационный scope."
         )
     lines.extend([
-        f"• 1+ линия: {with_odds}/{inv_total} ({_pct(with_odds, inv_total)}) | 1+ контекст: {with_context}/{inv_total} ({_pct(with_context, inv_total)})",
-        f"• 2+ букмекера: {price2}/{inv_total} ({_pct(price2, inv_total)})",
+        f"• 1+ линия: {_ratio(with_odds, inv_total)} | 1+ контекст: {_ratio(with_context, inv_total)}",
+        f"• 2+ подтверждения цены: {_ratio(price2, inv_total)} (не финальный кворум)",
     ])
     if raw_book_line:
         lines.append(raw_book_line)
@@ -527,34 +541,50 @@ def render(payload: dict[str, Any]) -> str:
     if snapshot_line:
         lines.append(snapshot_line)
     lines.extend([
-        f"• 2+ independent odds-source: {odds_sources2}/{inv_total} ({_pct(odds_sources2, inv_total)}) — обязательный блок публикации",
-        f"• 2+ контекста: {context2}/{inv_total} ({_pct(context2, inv_total)})",
-        f"• Готово для модели: {ready_model}/{inv_total} ({_pct(ready_model, inv_total)})",
+        f"• 2+ независимых источника линий: {_ratio(odds_sources2, inv_total)}",
+        f"• 2+ независимых контекста: {_ratio(context2, inv_total)}",
+        f"• Готово для модели: {_ratio(ready_model, inv_total)}",
     ])
+    progressive = diag.get("progressive_core_coverage")
+    if isinstance(progressive, dict):
+        contract = progressive.get("contract")
+        counts = progressive.get("counts")
+        if isinstance(contract, dict):
+            for field, label in (
+                ("core_odds_providers", "Active core odds/line"),
+                ("core_context_providers", "Active core context"),
+                ("excluded_core_providers", "Excluded from active core"),
+            ):
+                providers = contract.get(field)
+                if isinstance(providers, list):
+                    lines.append(f"• {label}: {','.join(sorted(str(x) for x in providers)) or 'нет'} (сохранённый план)")
+        if isinstance(counts, dict) and counts.get("window_0_12h") == 0:
+            lines.append("• Progressive coverage не видит матчей в ближайшие 12 часов (сохранённый план).")
     if window_counts:
-        lines.extend(["", "🧭 Покрытие ближайших окон"])
+        lines.extend(["", "🧭 Покрытие ближайших окон (legacy-матрица, не финальный допуск)"])
         for key in ("0-4", "4-8", "8-12", "12-16", "16-20", "20-24", ">24"):
             w = window_counts.get(key) if isinstance(window_counts.get(key), dict) else {}
             if not w:
                 continue
             lines.append(
-                f"• {key} ч: матчей {_as_int(w.get('matches'))}; "
-                f"2+ бук {_as_int(w.get('bookmaker_2plus'))}; "
-                f"2+ конт {_as_int(w.get('context_2plus'))}; "
-                f"A-cover {_as_int(w.get('a_contract'))}; "
-                f"B-cover {_as_int(w.get('b_contract'))}; "
-                f"ждут line {_as_int(w.get('waiting_movement'))}"
+                f"• {key} ч: матчей {_display_count(_count(w.get('matches')))}; "
+                f"2+ бук {_display_count(_count(w.get('bookmaker_2plus'), _count(w.get('matches'))))}; "
+                f"2+ конт {_display_count(_count(w.get('context_2plus'), _count(w.get('matches'))))}; "
+                f"A-cover {_display_count(_count(w.get('a_contract'), _count(w.get('matches'))))}; "
+                f"B-cover {_display_count(_count(w.get('b_contract'), _count(w.get('matches'))))}; "
+                f"ждут line {_display_count(_count(w.get('waiting_movement'), _count(w.get('matches'))))}; "
+                f"strict-ready fresh {_display_count(_count(w.get('strict_ready_fresh'), _count(w.get('matches'))))}; "
+                f"already sent {_display_count(_count(w.get('already_published'), _count(w.get('matches'))))}"
             )
     lines.extend([
         "",
         "🏷️ A/B-tier публикация",
-        f"• A-tier strict-ready: {max(ready_publish, published_count)} | опубликовано: {published_count}",
-        "  A-tier = 2+ букмекера по той же стороне рынка + 2+ контекста + подтверждённое движение линии + value.",
-        f"• B-tier bookmaker coverage: {price2} | fallback опубликовано: {fallback_published}",
-        "  B-tier = 2+ букмекера + 1+ контекст + второй снимок линии + value сохранился.",
-        f"• Пересечение 2+ букмекера ∩ 2+ контекста: до {min(price2, context2)} матчей; exact-ready считается после movement/value/xG.",
-        "• A-cover/B-cover в окнах = покрытие; strict-ready = после movement/value/xG/quality.",
-        "• 2+ independent odds-source — A-tier strict metric; для B-tier не обязательный блок.",
+        f"• A/B legacy coverage intersection: {_ratio(joint, inv_total)}",
+        "  Сохранённое пересечение 2+ источников линии, 2+ подтверждений цены и 2+ контекстов — не финальный допуск.",
+        f"• Ready publish fresh: {_display_count(strict_fresh)} | already sent: {_display_count(already_sent)}",
+        f"• Опубликовано: {published_count} | fallback опубликовано: {fallback_published}",
+        "• A/B coverage не заменяет проверки текущей цены, движения, value, xG и качества.",
+        "• B-tier в активном native-процессе — только наблюдение.",
     ])
     if price_guard:
         lines.append(f"• Price-integrity guard: снял {_as_int(price_guard.get('removed_total'))} подозрительных кандидатов до fallback.")
@@ -597,12 +627,12 @@ def render(payload: dict[str, Any]) -> str:
         lines.append(f"• Есть кандидаты, но timing guard отложил {timing_deferred_total} до финального регулярного run перед стартом. Сейчас публикацию не форсируем.")
     elif _as_int(price_guard.get('removed_total')) > 0 and _as_int(funnel.get('fallback_candidates_seen')) == 0:
         lines.append("• Fallback-пул опустел после price-integrity: подозрительные цены не публикуем, даже если EV выглядел положительным.")
-    elif ("line movement" in top_reason.lower() or "line_movement" in raw_top_reason) and waiting_line_next_run > 0:
+    elif _line_lifecycle_reason(raw_top_reason) and waiting_line_next_run > 0:
         lines.append("• Есть кандидат по bookmaker-contract, но нужен второй снимок линии. Ждём следующий регулярный run.")
-    elif ("line movement" in top_reason.lower() or "line_movement" in raw_top_reason) and dropped_final_line > 0:
+    elif _line_lifecycle_reason(raw_top_reason) and dropped_final_line > 0:
         lines.append("• Кандидат был проверен финальным line guard и снят: публикацию не форсируем, пока edge/EV/movement ниже порога.")
     else:
-        lines.append("• Не форсировать публикацию: текущие кандидаты отрезаны xG/quality/value/line movement, а не старым требованием 2 independent odds sources.")
+        lines.append("• Не форсировать публикацию: проверить текущие quality/xG/value, независимые источники и движение линии.")
     if lost_mapping > 0:
         lines.append("• Есть mapping gap между raw bookmaker coverage и normalized inventory: следующий слой — матчинг raw odds-api offers к frozen inventory.")
     lines.append("• Ценовой контракт сейчас: 2+ букмекера по той же стороне рынка; price-integrity guard остаётся обязательным.")
@@ -635,5 +665,11 @@ _write_status({
 })
 
 
+def main() -> int:
+    v7.v5.build_payload = build_payload
+    v7.v5.render = render
+    return int(v7.v5.main() or 0)
+
+
 if __name__ == "__main__":
-    raise SystemExit(v7.v5.main())
+    raise SystemExit(main())

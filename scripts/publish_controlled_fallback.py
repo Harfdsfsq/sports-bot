@@ -2244,6 +2244,11 @@ def build_message(candidate: dict[str, Any], metrics: dict[str, Any], tier: str,
     )
 
 
+def _watchlist_count(metrics: dict[str, Any], key: str) -> str:
+    value = metrics.get(key)
+    return str(value) if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else "н/д"
+
+
 def build_no_pick_message(report: dict[str, Any]) -> str:
     counter: Counter[str] = Counter()
     for item in report.get("evaluated") or []:
@@ -2280,7 +2285,8 @@ def build_no_pick_message(report: dict[str, Any]) -> str:
             lines.append(
                 f"• {home} — {away}: {market_title(family)} {selection}{point_text}, "
                 f"EV {float(metrics.get('canonical_ev_pct') or 0.0):+.1f}%, "
-                f"линий {int(metrics.get('books_count') or 0)} — не публикую: {reasons}"
+                f"букмекеров {_watchlist_count(metrics, 'books_count')}, источников линии {_watchlist_count(metrics, 'odds_sources_count')}, "
+                f"контекст {_watchlist_count(metrics, 'confirmation_sources_count')} — не публикую: {reasons}"
             )
     if counter:
         lines.append("Причины отказа:")

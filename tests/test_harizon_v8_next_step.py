@@ -1,4 +1,4 @@
-from scripts.send_harizon_telegram_run_report_v8 import _next_step
+from scripts.send_harizon_telegram_run_report_v8 import render
 
 
 def test_next_step_prefers_current_quality_block_over_background_line_waiting() -> None:
@@ -9,10 +9,11 @@ def test_next_step_prefers_current_quality_block_over_background_line_waiting() 
         "samples": {"fallback_evaluated": [{"reject_reasons": ["xg_direction_conflict"]}]},
     }
 
-    text = _next_step(payload, {"matches_waiting_line_movement": 197}, {})
+    payload["line_guard"] = {"waiting_next_run": 197}
+    text = render(payload)
 
     assert "quality/xG/value" in text
-    assert "publish/decline" not in text
+    assert "нужен второй снимок линии" not in text
 
 
 def test_next_step_waits_when_current_candidate_needs_line_recheck() -> None:
@@ -26,6 +27,7 @@ def test_next_step_waits_when_current_candidate_needs_line_recheck() -> None:
         },
     }
 
-    text = _next_step(payload, {"matches_waiting_line_movement": 197}, {})
+    payload["line_guard"] = {"waiting_next_run": 197}
+    text = render(payload)
 
-    assert "publish/decline" in text
+    assert "нужен второй снимок линии" in text
