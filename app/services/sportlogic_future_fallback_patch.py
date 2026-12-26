@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-UTC = timezone.utc
 _MARK = "_harizon_sportlogic_future_fallback_patch_v1"
 
 
@@ -44,9 +43,12 @@ def _future_rows(provider: Any, rows: list[dict[str, Any]], days_ahead: int = 2)
 def install() -> bool:
     from app.providers.sportlogic_provider import SportLogicProvider
 
-    if getattr(SportLogicProvider, _MARK, False):
+    cls: Any = SportLogicProvider
+    if getattr(cls, "RETIRED", False) or getattr(cls, _MARK, False):
         return False
-    original = SportLogicProvider._load_fixtures_for_matches
+    original = getattr(cls, "_load_fixtures_for_matches", None)
+    if not callable(original):
+        return False
 
     async def patched(self, matches):
         fixtures, stats, preview = await original(self, matches)
@@ -74,6 +76,6 @@ def install() -> bool:
         stats["broad_future_rows"] = 0
         return fixtures, stats, preview
 
-    SportLogicProvider._load_fixtures_for_matches = patched
-    setattr(SportLogicProvider, _MARK, True)
+    cls._load_fixtures_for_matches = patched
+    setattr(cls, _MARK, True)
     return True

@@ -1,24 +1,25 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import UTC, datetime, timedelta
 
 
-def test_sportlogic_game_id_prefers_game_id_over_odds_row_id():
+def test_retired_sportlogic_cannot_supply_odds_by_game_or_odds_row_id(monkeypatch):
+    import httpx
+
     from app.providers.sportlogic_provider import SportLogicProvider
 
-    row = {
-        "id": 6631453,  # odds-row id; must not be used for /games/{id}
-        "game_id": 41200,
-        "market_id": 1,
-        "option_name": "Home",
-        "odds": "1.18",
-        "bookmaker": {"id": 1, "name": "Bet365"},
-    }
+    def forbidden(*args, **kwargs):
+        raise AssertionError("retired provider must not fetch odds or results")
 
-    assert SportLogicProvider._game_id(row) == "41200"
-    assert SportLogicProvider._event_id(row) == "41200"
+    monkeypatch.setattr(httpx.Client, "send", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    monkeypatch.setenv("SPORTLOGIC_API_KEY", "test-key")
+    provider = SportLogicProvider()
+    for fixture_id in (41200, "41200", 6631453, "6631453"):
+        assert provider.get_odds(fixture_id) == []
+        assert provider.get_results(fixture_id) == {}
+    assert provider._stats("offers")["requests"] == 0
 
 
 def test_progressive_coverage_state_resets_when_target_date_changes(tmp_path, monkeypatch):
@@ -238,7 +239,7 @@ def test_controlled_fallback_guard_ignores_stale_windowed_block_when_candidate_m
 def test_controlled_fallback_final_cron_allows_candidate_after_line_recheck(monkeypatch):
     import scripts.publish_controlled_fallback_guarded as guarded
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     candidate = {
         "match_key": "soccer|jazz|salpa|2026-05-28",
         "family": "totals",
@@ -255,7 +256,7 @@ def test_controlled_fallback_final_cron_allows_candidate_after_line_recheck(monk
 def test_controlled_fallback_final_window_allows_last_check_without_prior_snapshot(monkeypatch):
     import scripts.publish_controlled_fallback_guarded as guarded
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     candidate = {
         "match_key": "soccer|jazz|salpa|2026-05-28",
         "family": "totals",
@@ -272,7 +273,7 @@ def test_controlled_fallback_final_window_allows_last_check_without_prior_snapsh
 def test_controlled_fallback_waits_for_next_cron_until_line_recheck(monkeypatch):
     import scripts.publish_controlled_fallback_guarded as guarded
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     candidate = {
         "match_key": "soccer|jazz|salpa|2026-05-28",
         "family": "totals",
