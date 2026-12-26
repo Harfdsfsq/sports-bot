@@ -213,8 +213,16 @@ class DailyQualityRunner(PredictionRunner):
         return valid
 
     async def _fetch_matches(self):
+        from app.services.inventory_discovery_reserve import refill_registry
+
         matches, stats = self._load_day_inventory_matches(datetime.now(UTC))
         self.registry.sync(matches)
+        # Refill only vacancies for today's registry, after reviewed merges.
+        # A reserve never counts as a collected card until ordinary admission.
+        stats["discovery_reserve"] = refill_registry(
+            self.registry, read_json(stats["path"], {}) if stats.get("path") else {},
+            timedelta(hours=min(48, max(4, float(os.getenv("DAILY_DATA_COLLECTION_WINDOW_HOURS", "24")))))
+        )
         # Prefetch the next day within the collection horizon; publication remains 4h.
         next_matches, _ = self._load_day_inventory_matches(datetime.now(UTC) + timedelta(days=1))
         self.next_day_inventory_count = len(next_matches)

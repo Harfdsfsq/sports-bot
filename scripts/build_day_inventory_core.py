@@ -903,6 +903,14 @@ async def main_async() -> int:
     existing = {} if env_bool("DAY_INVENTORY_REBUILD_FROM_SCRATCH", False) else store.load_inventory(local_date)
     payload = store.build_payload(local_date=local_date, matches=selected, source_meta=source_meta, existing=existing)
     payload = enrich_payload_coverage(payload)
+    from app.services.inventory_discovery_reserve import RESERVE_LIMIT, build_reserve
+
+    # Keep a bounded, separate pool from the same discovery response. No new
+    # provider request, and none of these rows are counted before admission.
+    payload["discovery_reserve"] = build_reserve(
+        top_cut(merged, max_matches + RESERVE_LIMIT), selected, local_date, datetime.now(UTC)
+    )
+    payload["counts"]["discovery_reserve_rows"] = len(payload["discovery_reserve"]["matches"])
     payload["daily_inventory_revision"] = 4
     payload.setdefault("counts", {})["matches_after_top_cut"] = len(selected)
     payload["counts"]["target_matches"] = max_matches
