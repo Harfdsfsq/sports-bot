@@ -368,6 +368,8 @@ class DailyMatchRegistry:
                 labels.append("expired_quote")
             if "fixture_identity_mismatch" in account_results:
                 labels.append("fixture_identity_mismatch")
+            if diagnostic.get("reason") == "discovery_fixture_identity_mismatch":
+                labels.append("discovery_fixture_identity_mismatch")
             if "event_not_found" in account_results:
                 labels.append("provider_event_not_found")
             if account_results & {"empty_bookmakers", "response_absent"}:

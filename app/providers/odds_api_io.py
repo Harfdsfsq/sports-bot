@@ -531,6 +531,8 @@ class OddsApiIoProvider:
                         discovery_complete = True
                         break
             mapping: dict[str, dict[str, Any]] = dict(registry_mapping)
+            rejected_discovery: dict[str, list[int]] = defaultdict(list)
+            bound_by_id = {row["event"]["id"]: row["match"] for row in registry_mapping.values()}
             for raw_event in events:
                 event = self._parse_event(raw_event)
                 if event is None:
@@ -545,12 +547,16 @@ class OddsApiIoProvider:
                 if matched is None:
                     stats["unmatched_offer_events"] += 1
                     continue
+                if daily and self._discovery_identity_rejected(raw_event, matched, event["id"], bound_by_id):
+                    rejected_discovery[matched.match_key].append(event["id"])
+                    continue
                 existing = mapping.get(matched.match_key)
                 if existing is None or float(event.get("match_score") or 0.0) > float(existing["event"].get("match_score") or 0.0):
                     mapping[matched.match_key] = {"match": matched, "event": event}
 
             stats["events_matched"] = len(mapping)
             if daily:
+                stats["discovery_identity_rejected_events"] = sum(len(ids) for ids in rejected_discovery.values())
                 diagnostics = {
                     m.match_key: {"home": m.home_team, "away": m.away_team,
                                   "event_id": (mapping.get(m.match_key) or {}).get("event", {}).get("id"),
@@ -560,8 +566,13 @@ class OddsApiIoProvider:
                 if discovery_complete:
                     attempted_keys.update(m.match_key for m in registry_missing if m.match_key not in mapping)
                 for m in registry_missing:
+                    if m.match_key in rejected_discovery:
+                        diagnostics[m.match_key]["discovery_rejected_event_ids"] = sorted(set(rejected_discovery[m.match_key]))
                     if m.match_key not in mapping:
-                        diagnostics[m.match_key]["reason"] = "event_not_found" if discovery_complete else "discovery_incomplete"
+                        diagnostics[m.match_key]["reason"] = (
+                            "discovery_fixture_identity_mismatch" if m.match_key in rejected_discovery
+                            else "event_not_found" if discovery_complete else "discovery_incomplete"
+                        )
             for item in mapping.values():
                 quality = item["event"].get("match_quality")
                 if quality == "exact":
@@ -1306,6 +1317,22 @@ class OddsApiIoProvider:
             "commence_time": commence_time,
             "raw": raw,
         }
+
+    @staticmethod
+    def _discovery_identity_rejected(raw, match, event_id, bound_by_id):
+        """Do not spend a quote request on a known contradictory discovery.
+
+        A pending discovery with fixture metadata must meet the existing quote
+        identity guard. Keep the exact-bound collision route available when
+        the same discovery independently verifies an already bound card.
+        Incomplete discovery status is not a negative identity receipt.
+        """
+        from app.services.odds_line_audit import quote_identity_reason
+
+        if quote_identity_reason(raw, match, event_id) != "fixture_identity_mismatch":
+            return False
+        bound = bound_by_id.get(event_id)
+        return bound is None or not OddsApiIoProvider._exact_bound_fixture(raw, bound, event_id)
 
     @staticmethod
     def _exact_bound_fixture(raw, match, event_id):
