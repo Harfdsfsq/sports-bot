@@ -1851,7 +1851,22 @@ def already_has_picks() -> bool:
     return published_to_telegram > 0 and env_bool("CONTROLLED_FALLBACK_SKIP_IF_INTERNAL_PUBLISHED", True)
 
 
+def fallback_delivery_allowed() -> bool:
+    # Live legacy delivery is never implicit, including no-pick reports.
+    explicit_false = {"0", "false", "no", "off"}
+    return (
+        str(os.getenv("PUBLISH_DRY_RUN") or "").strip().lower() in explicit_false
+        and str(os.getenv("CONTROLLED_FALLBACK_DRY_RUN") or "").strip().lower() in explicit_false
+        and env_bool("CONTROLLED_FALLBACK_SEND_TELEGRAM", False)
+        and env_bool("CONTROLLED_FALLBACK_TELEGRAM_ENABLED", False)
+        and not env_bool("HARIZON_MANUAL_DRY_RUN", False)
+        and str(os.getenv("RUN_MODE") or "").strip().lower() != "dry_run"
+    )
+
+
 def send_telegram(text: str) -> tuple[bool, str]:
+    if not fallback_delivery_allowed():
+        return False, "dry_run_or_delivery_disabled"
     token = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
@@ -2299,6 +2314,7 @@ def main() -> int:
     report: dict[str, Any] = {
         "created_at": datetime.now(UTC).isoformat(),
         "enabled": env_bool("CONTROLLED_FALLBACK_ENABLED", True),
+        "dry_run": not fallback_delivery_allowed(),
         "published": False,
         "status": "not_started",
         "candidates_seen": 0,
@@ -2380,7 +2396,7 @@ def main() -> int:
         report["watchlist"] = build_watchlist(report.get("evaluated") or [])
         write_json("artifacts/controlled-fallback-report.json", report)
         write_json(".data/exports/latest-controlled-fallback-report.json", report)
-        if env_bool("CONTROLLED_FALLBACK_SEND_NO_PICK_REPORT", True) and not env_bool("PUBLISH_DRY_RUN", False):
+        if env_bool("CONTROLLED_FALLBACK_SEND_NO_PICK_REPORT", False) and fallback_delivery_allowed():
             sent, send_result = send_telegram(build_no_pick_message(report))
             report["no_pick_report_sent"] = sent
             report["telegram_result"] = send_result
@@ -2395,7 +2411,7 @@ def main() -> int:
         report["watchlist"] = build_watchlist(report.get("evaluated") or [])
         write_json("artifacts/controlled-fallback-report.json", report)
         write_json(".data/exports/latest-controlled-fallback-report.json", report)
-        if env_bool("CONTROLLED_FALLBACK_SEND_NO_PICK_REPORT", True) and not env_bool("PUBLISH_DRY_RUN", False):
+        if env_bool("CONTROLLED_FALLBACK_SEND_NO_PICK_REPORT", False) and fallback_delivery_allowed():
             sent, send_result = send_telegram(build_no_pick_message(report))
             report["no_pick_report_sent"] = sent
             report["telegram_result"] = send_result
@@ -2409,7 +2425,7 @@ def main() -> int:
     else:
         message = build_top_bundle_message(selected_items, bankroll)
 
-    dry_run = env_bool("PUBLISH_DRY_RUN", False) or not env_bool("CONTROLLED_FALLBACK_SEND_TELEGRAM", True)
+    dry_run = not fallback_delivery_allowed()
     sent = False
     send_result = "dry_run"
     if not dry_run:
@@ -2486,7 +2502,8 @@ def main() -> int:
                     },
                 }
             )
-        save_sent_index(sent_index)
+        if sent:
+            save_sent_index(sent_index)
     else:
         for chosen, metrics, tier, stake in selected_items:
             selected_rows.append(

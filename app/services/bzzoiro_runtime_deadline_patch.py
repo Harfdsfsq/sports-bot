@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Apply a bounded but less starved Bzzoiro runtime policy.
 
 Bzzoiro/BSD is the best context source in this project (xG, prediction, stats,
@@ -9,14 +7,16 @@ keeps a hard coroutine deadline, but gives Bzzoiro enough budget to finish a
 near-window pass and targeted odds/detail bridge.
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
+import math
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-UTC = timezone.utc
 OUT = Path(".data/exports/latest-bzzoiro-runtime-deadline.json")
 ART = Path("artifacts/run-bot/latest-bzzoiro-runtime-deadline.json")
 
@@ -48,12 +48,29 @@ def _write(payload: dict[str, Any]) -> None:
             pass
 
 
+def _effective_policy() -> dict[str, str]:
+    effective: dict[str, str] = {}
+    for key, default in POLICY.items():
+        raw = os.getenv(key)
+        if key == "BZZOIRO_TARGET_NEAR_WINDOW_FIRST":
+            effective[key] = default
+            continue
+        try:
+            requested = int(raw) if raw is not None else int(default)
+        except (ValueError, TypeError):
+            requested = int(default)
+        # A legacy installer may constrain an existing deployment limit but
+        # must never increase it, including an explicit zero request grant.
+        effective[key] = str(max(0, min(requested, int(default))))
+    return effective
+
+
 def _deadline_seconds() -> float:
     try:
         value = float(os.getenv("BZZOIRO_RUNTIME_PROVIDER_DEADLINE_SECONDS") or 145.0)
-    except Exception:
+    except (ValueError, TypeError):
         value = 145.0
-    return max(45.0, min(value, 170.0))
+    return max(0.0, min(value, 170.0)) if math.isfinite(value) else 145.0
 
 
 def _budget_snapshot() -> dict[str, Any]:
@@ -66,8 +83,8 @@ def _budget_snapshot() -> dict[str, Any]:
 
 
 def install() -> dict[str, Any]:
-    for key, value in POLICY.items():
-        os.environ[key] = value
+    policy = _effective_policy()
+    os.environ.update(policy)
     try:
         from app.providers import bzzoiro_v2
     except Exception as exc:
@@ -80,7 +97,7 @@ def install() -> dict[str, Any]:
         _write(result)
         return result
     if getattr(cls, "_harizon_provider_deadline_patched", False):
-        return {"status": "already_patched", "deadline_seconds": _deadline_seconds(), "policy": POLICY}
+        return {"status": "already_patched", "deadline_seconds": _deadline_seconds(), "policy": policy}
     original = getattr(cls, "fetch_context", None)
     if not callable(original):
         result = {"status": "fetch_context_missing"}
@@ -99,7 +116,7 @@ def install() -> dict[str, Any]:
                 "deadline_seconds": deadline,
                 "elapsed_seconds": round(elapsed, 3),
                 "hard_budget": _budget_snapshot(),
-                "policy": POLICY,
+                "policy": policy,
                 "publication_contract_relaxed": False,
             })
             return result
@@ -127,7 +144,7 @@ def install() -> dict[str, Any]:
                 "deadline_seconds": deadline,
                 "elapsed_seconds": round(elapsed, 3),
                 "hard_budget": hard_budget,
-                "policy": POLICY,
+                "policy": policy,
                 "publication_contract_relaxed": False,
             })
             return {}, stats, preview
@@ -138,7 +155,7 @@ def install() -> dict[str, Any]:
         "status": "installed",
         "created_at_utc": datetime.now(UTC).isoformat(),
         "deadline_seconds": _deadline_seconds(),
-        "policy": POLICY,
+        "policy": policy,
         "publication_contract_relaxed": False,
     }
     _write(payload)

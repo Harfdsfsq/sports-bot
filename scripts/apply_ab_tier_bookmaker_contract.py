@@ -1,15 +1,15 @@
-from __future__ import annotations
-
 """Apply the strict HARIZON A/B publication evidence contract.
 
-Both A-tier and B-tier require 2 independent odds sources, 2 bookmaker/price
-confirmations, 2 context sources and the normal value/quality/movement guards.
-The tier label may still rank candidates, but it no longer relaxes evidence.
+Both A-tier and B-tier legacy coverage require 2 independent odds sources,
+2 bookmaker/price confirmations, 2 context sources and normal guards.
+The legacy reserve is paper-only; B is never a live publication tier.
 """
+
+from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 CONTRACT_ENV = {
@@ -31,6 +31,14 @@ CONTRACT_ENV = {
 
     # Controlled fallback must follow the same owner contract.
     "CONTROLLED_FALLBACK_MIN_ODDS_SOURCES": "2",
+    "CONTROLLED_FALLBACK_MIN_INDEPENDENT_SOURCES": "2",
+    "CONTROLLED_FALLBACK_DRY_RUN": "true",
+    "CONTROLLED_FALLBACK_SEND_TELEGRAM": "false",
+    "CONTROLLED_FALLBACK_TELEGRAM_ENABLED": "false",
+    "CONTROLLED_FALLBACK_SEND_NO_PICK_REPORT": "false",
+    "CONTROLLED_FALLBACK_TELEGRAM_ALLOW_TIER_B": "false",
+    "CONTROLLED_FALLBACK_TIER_B_PUBLISH_ENABLED": "false",
+    "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_SINGLE_LINE_ENABLED": "false",
     "CONTROLLED_FALLBACK_MIN_CONTEXT_SOURCES": "2",
     "CONTROLLED_FALLBACK_MIN_CONFIRMATION_SOURCES": "2",
     "CONTROLLED_FALLBACK_REQUIRE_2_BOOKS_FOR_TELEGRAM": "true",
@@ -91,13 +99,14 @@ def main() -> int:
     out = Path(".data/exports/latest-ab-tier-bookmaker-contract-policy.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "status": "applied",
         "contract": {
             "A": {"min_odds_sources": 2, "min_bookmakers": 2, "min_context_sources": 2},
-            "B": {"min_odds_sources": 2, "min_bookmakers": 2, "min_context_sources": 2},
+            "B": {"min_odds_sources": 2, "min_bookmakers": 2, "min_context_sources": 2, "mode": "paper_only"},
+            "legacy_fallback_delivery": "disabled",
             "independent_odds_sources": "required",
-            "guards_unchanged": ["quality", "line_movement", "price_integrity", "dedupe"],
+            "guards_unchanged": ["quality", "line_movement", "price_integrity", "dedupe", "value"],
         },
         "env": CONTRACT_ENV,
     }

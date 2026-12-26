@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Hard wall-clock/request budget for the expensive Bzzoiro v2 detail layer.
 
 The v2 provider can issue one request per event for odds, stats, metadata,
@@ -14,16 +12,18 @@ prediction endpoint does not remove the pre-match xG source.  Publication
 contracts are not relaxed.
 """
 
+from __future__ import annotations
+
+import contextlib
 import json
 import os
 import threading
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-UTC = timezone.utc
 OUT = Path(".data/exports/latest-bzzoiro-runtime-hard-budget.json")
 ART = Path("artifacts/run-bot/latest-bzzoiro-runtime-hard-budget.json")
 
@@ -62,20 +62,21 @@ def _float_env(name: str, default: float, minimum: float = 0.0) -> float:
 
 
 def _request_cap() -> int:
-    requested = _int_env("BZZOIRO_RUNTIME_HARD_REQUEST_CAP", 120, 1)
-    absolute = _int_env("BZZOIRO_RUNTIME_ABSOLUTE_MAX_REQUESTS", 140, 1)
-    return min(requested, absolute)
+    requested = _int_env("BZZOIRO_RUNTIME_HARD_REQUEST_CAP", 120)
+    absolute = _int_env("BZZOIRO_RUNTIME_ABSOLUTE_MAX_REQUESTS", 140)
+    grant = _int_env("BZZOIRO_REQUEST_BUDGET_GRANTED", 0) if os.getenv("BZZOIRO_REQUEST_BUDGET_GRANTED") is not None else absolute
+    return min(requested, absolute, grant)
 
 
 def _wall_seconds() -> float:
-    requested = _float_env("BZZOIRO_RUNTIME_HARD_SECONDS", 150.0, 10.0)
-    absolute = _float_env("BZZOIRO_RUNTIME_ABSOLUTE_MAX_SECONDS", 210.0, 10.0)
+    requested = _float_env("BZZOIRO_RUNTIME_HARD_SECONDS", 150.0)
+    absolute = _float_env("BZZOIRO_RUNTIME_ABSOLUTE_MAX_SECONDS", 210.0)
     return min(requested, absolute)
 
 
 def _detail_match_limit() -> int:
-    requested = _int_env("BZZOIRO_RUNTIME_DETAIL_MATCH_LIMIT", 48, 1)
-    absolute = _int_env("BZZOIRO_RUNTIME_ABSOLUTE_DETAIL_MATCH_LIMIT", 64, 1)
+    requested = _int_env("BZZOIRO_RUNTIME_DETAIL_MATCH_LIMIT", 48)
+    absolute = _int_env("BZZOIRO_RUNTIME_ABSOLUTE_DETAIL_MATCH_LIMIT", 64)
     return min(requested, absolute)
 
 
@@ -271,10 +272,8 @@ def install() -> dict[str, Any]:
         finally:
             for name, value in saved.items():
                 if value is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         setattr(self, name, value)
-                    except Exception:
-                        pass
 
         if isinstance(stats, dict):
             stats["runtime_hard_budget"] = snapshot()

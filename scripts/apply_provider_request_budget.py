@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Apply provider request-budget policy.
 
 This layer is intentionally conservative and no longer hard-disables
@@ -7,9 +5,11 @@ API-Football or OddsPapi.  Daily/monthly-limited providers are controlled by the
 final per-run contract in scripts/apply_per_run_api_quota_contract.py.
 """
 
+from __future__ import annotations
+
 import json
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -21,13 +21,11 @@ EXPORT_PATH = ROOT / ".data" / "exports" / "latest-provider-request-budget.json"
 EFFECTIVE_RUNTIME_PATH = ROOT / ".data" / "exports" / "latest-harizon-runtime-policy.json"
 MARKET_INTEGRITY_CHECK_PATH = ROOT / ".data" / "exports" / "latest-market-integrity-runtime-check.json"
 GITHUB_ENV = os.getenv("GITHUB_ENV")
-UTC = timezone.utc
 MSK = ZoneInfo(os.getenv("APP_TIMEZONE") or os.getenv("TZ") or "Europe/Moscow")
 
-# Only the broken Bookies API integration stays forcibly removed.  API-Football
-# and OddsPapi are valid limited providers and may be enabled by the per-run
-# contract when secrets are present.
-REMOVED_PROVIDERS = {"bookies_api"}
+# Neither retired provider may be revived by old policy JSON.
+# API-Football and OddsPapi remain valid limited providers.
+REMOVED_PROVIDERS = {"bookies_api", "sportlogic"}
 LIMITED_PROVIDER_DISABLE_PREFIXES = ("API_FOOTBALL", "ODDSPAPI")
 
 
@@ -151,6 +149,20 @@ def removed_provider_env() -> dict[str, str]:
         "BOOKIES_API_ODDS_FETCH_LIMIT": "0",
         "BOOKIES_API_REQUEST_BUDGET_GRANTED": "0",
         "BOOKIES_API_REQUEST_BUDGET_REASON": "removed_from_project",
+        "SPORTLOGIC_ENABLED": "false",
+        "ENABLE_SPORTLOGIC": "false",
+        "DAY_INVENTORY_ENABLE_SPORTLOGIC": "false",
+        "SPORTLOGIC_CONTROLLED_ODDS_ENABLED": "false",
+        "SPORTLOGIC_PER_RUN_MAX": "0",
+        "SPORTLOGIC_MAX_HTTP_REQUESTS_PER_RUN": "0",
+        "SPORTLOGIC_REQUESTS_MAX_PER_RUN": "0",
+        "SPORTLOGIC_MAX_REQUESTS_PER_RUN": "0",
+        "SPORTLOGIC_REQUEST_BUDGET_GRANTED": "0",
+        "SPORTLOGIC_REQUEST_BUDGET_REASON": "retired_zero_yield",
+        "SPORTLOGIC_MATCH_LIMIT": "0",
+        "SPORTLOGIC_CONTEXT_MATCH_LIMIT": "0",
+        "SPORTLOGIC_ODDS_MATCH_LIMIT": "0",
+        "DAY_INVENTORY_SPORTLOGIC_MAX_REQUESTS": "0",
     }
 
 
@@ -168,29 +180,30 @@ def _drop_legacy_limited_provider_disables(env: dict[str, str]) -> dict[str, str
 def manual_probe_without_force_publish() -> bool:
     if truthy(os.getenv("HARIZON_MANUAL_DRY_RUN")) or str(os.getenv("RUN_MODE") or "").strip().lower() == "dry_run":
         return True
-    if str(os.getenv("GITHUB_EVENT_NAME") or "").strip() != "workflow_dispatch":
-        return False
-    return truthy(os.getenv("PUBLISH_DRY_RUN"))
+    # Scheduled, manual and local invocations have the same default: paper.
+    return str(os.getenv("PUBLISH_DRY_RUN") or "").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def final_market_integrity_env() -> dict[str, str]:
     manual_dry_run = manual_probe_without_force_publish()
     fast_inventory = truthy(os.getenv("HARIZON_FAST_INVENTORY_LOCK") or os.getenv("DAY_INVENTORY_FAST_MODE") or "false")
     inventory_merge = "false" if fast_inventory else str(os.getenv("DAY_INVENTORY_FORCE_PROVIDER_MERGE") or "true").lower()
-    runtime_version = "harizon-runtime-policy-v6-strict-full-inventory"
+    runtime_version = "harizon-runtime-policy-v7-strict-legacy-paper"
     env = {
         "HARIZON_RUNTIME_POLICY_VERSION": runtime_version,
         "PUBLISH_ALLOW_B_TIER": "true",
         "PUBLISH_COVERAGE_TIER_MODE": "hybrid",
-        "CONTROLLED_FALLBACK_TELEGRAM_ALLOW_TIER_B": "true",
+        "CONTROLLED_FALLBACK_TELEGRAM_ALLOW_TIER_B": "false",
+        "CONTROLLED_FALLBACK_TIER_B_PUBLISH_ENABLED": "false",
         "HARIZON_EFFECTIVE_RUNTIME_POLICY_VERSION": runtime_version,
         "HARIZON_FAST_INVENTORY_LOCK": "true" if fast_inventory else "false",
         "HARIZON_MANUAL_DRY_RUN": str(manual_dry_run).lower(),
         "MANUAL_CONTROLLED_PUBLISH_ENABLED": str(os.getenv("MANUAL_CONTROLLED_PUBLISH_ENABLED") or "false").lower(),
         "PUBLISH_DRY_RUN": "true" if manual_dry_run or truthy(os.getenv("PUBLISH_DRY_RUN")) else "false",
-        "CONTROLLED_FALLBACK_DRY_RUN": "true" if manual_dry_run else "false",
-        "CONTROLLED_FALLBACK_SEND_TELEGRAM": "false" if manual_dry_run else "true",
-        "CONTROLLED_FALLBACK_TELEGRAM_ENABLED": "false" if manual_dry_run else "true",
+        "CONTROLLED_FALLBACK_DRY_RUN": "true",
+        "CONTROLLED_FALLBACK_SEND_TELEGRAM": "false",
+        "CONTROLLED_FALLBACK_TELEGRAM_ENABLED": "false",
+        "CONTROLLED_FALLBACK_SEND_NO_PICK_REPORT": "false",
         "MATCH_BOOTSTRAP_PROVIDER": os.getenv("MATCH_BOOTSTRAP_PROVIDER") or "odds_api_io",
         "DAY_INVENTORY_BOOTSTRAP_PROVIDER": os.getenv("DAY_INVENTORY_BOOTSTRAP_PROVIDER") or "odds_api_io",
         "DAY_INVENTORY_FORCE_PROVIDER_MERGE": inventory_merge,
@@ -202,14 +215,14 @@ def final_market_integrity_env() -> dict[str, str]:
         "MARKET_DERIVED_MIN_SOURCES": "2",
         "MARKET_DERIVED_CONSENSUS_RELIEF_MIN_BOOKS": "2",
         "MARKET_DERIVED_CONSENSUS_RELIEF_MIN_SOURCES": "2",
-        "CONTROLLED_FALLBACK_MIN_INDEPENDENT_SOURCES": "1",
-        "CONTROLLED_FALLBACK_MIN_ODDS_SOURCES": "1",
+        "CONTROLLED_FALLBACK_MIN_INDEPENDENT_SOURCES": "2",
+        "CONTROLLED_FALLBACK_MIN_ODDS_SOURCES": "2",
         "CONTROLLED_FALLBACK_MIN_CONTEXT_SOURCES": "2",
         "CONTROLLED_FALLBACK_MIN_CONFIRMATION_SOURCES": "2",
         "CONTROLLED_FALLBACK_REQUIRE_2_BOOKS_FOR_TELEGRAM": "true",
-        "CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM": "false",
-        "CONTROLLED_FALLBACK_REQUIRE_2_CONTEXT_SOURCES_FOR_TELEGRAM": "false",
-        "CONTROLLED_FALLBACK_REQUIRE_INDEPENDENT_SOURCES": "false",
+        "CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM": "true",
+        "CONTROLLED_FALLBACK_REQUIRE_2_CONTEXT_SOURCES_FOR_TELEGRAM": "true",
+        "CONTROLLED_FALLBACK_REQUIRE_INDEPENDENT_SOURCES": "true",
         "CONTROLLED_FALLBACK_REJECT_SINGLE_SOURCE_UNLESS_3_BOOKS": "true",
         "CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_STRICT": "true",
         "CONTROLLED_FALLBACK_PROXY_SINGLE_SOURCE_MIN_CONFIDENCE": "78.0",
@@ -224,8 +237,8 @@ def final_market_integrity_env() -> dict[str, str]:
         "CONTROLLED_FALLBACK_TIER_A_MIN_ODDS_SOURCES": "2",
         "CONTROLLED_FALLBACK_TIER_A_MIN_CONTEXT_SOURCES": "2",
         "CONTROLLED_FALLBACK_TIER_B_REQUIRE_ODDS_SOURCES": "true",
-        "CONTROLLED_FALLBACK_TIER_B_REQUIRE_INDEPENDENT_SOURCES": "false",
-        "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_SINGLE_LINE_ENABLED": "true",
+        "CONTROLLED_FALLBACK_TIER_B_REQUIRE_INDEPENDENT_SOURCES": "true",
+        "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_SINGLE_LINE_ENABLED": "false",
         "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_MIN_CONTEXT_SOURCES": "2",
         "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_MIN_CONFIDENCE": "76.0",
         "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_MIN_QUALITY": "78.0",
@@ -233,11 +246,10 @@ def final_market_integrity_env() -> dict[str, str]:
         "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_MIN_EV_PCT": "7.0",
         "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_REQUIRE_XG_HARD_CONFIRMATION": "true",
         "CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS": "2",
-        "CONTROLLED_FALLBACK_TIER_B_MIN_ODDS_SOURCES": "1",
+        "CONTROLLED_FALLBACK_TIER_B_MIN_ODDS_SOURCES": "2",
         "CONTROLLED_FALLBACK_TIER_B_MIN_CONTEXT_SOURCES": "2",
         "CONTROLLED_FALLBACK_TIER_B_MIN_CONFIRMATION_SOURCES": "2",
         "PUBLISH_TIER_B_MIN_CONTEXT_SOURCES": "2",
-        "CONTROLLED_FALLBACK_TIER_B_MIN_CONFIRMATION_SOURCES": "2",
         "CONTROLLED_FALLBACK_FINAL_MIN_EV_PCT": "6.0",
         "CONTROLLED_FALLBACK_FINAL_MIN_EDGE_PP": "3.0",
         "DISABLE_SPREADS_UNTIL_HANDICAP_PARSER_VERIFIED": "false",
@@ -248,16 +260,11 @@ def final_market_integrity_env() -> dict[str, str]:
     env.update(removed_provider_env())
     if manual_dry_run:
         env.update({
-            "MIN_KICKOFF_LEAD_MINUTES": "0",
+            "MIN_KICKOFF_LEAD_MINUTES": str(max(30, as_int(os.getenv("MIN_KICKOFF_LEAD_MINUTES"), 30))),
             "ADAPTIVE_MIN_KICKOFF_LEAD_ENABLED": "false",
-            "ADAPTIVE_MIN_KICKOFF_LEAD_MINUTES": "0",
-            "EMERGENCY_MIN_KICKOFF_LEAD_ENABLED": "true",
-            "EMERGENCY_MIN_KICKOFF_LEAD_MINUTES": "0",
-            "FORCE_RELAXED_MIN_KICKOFF_LEAD_ENABLED": "true",
-            "FORCE_RELAXED_MIN_KICKOFF_LEAD_MINUTES": "0",
-            "MANUAL_LATE_MODE_ENABLED": "true",
-            "MANUAL_LATE_MIN_KICKOFF_LEAD_MINUTES": "0",
-            "MANUAL_LATE_ADAPTIVE_MIN_KICKOFF_LEAD_MINUTES": "0",
+            "EMERGENCY_MIN_KICKOFF_LEAD_ENABLED": "false",
+            "FORCE_RELAXED_MIN_KICKOFF_LEAD_ENABLED": "false",
+            "MANUAL_LATE_MODE_ENABLED": "false",
         })
     return env
 
@@ -282,10 +289,30 @@ def market_integrity_check(env: dict[str, str], policy_version: str | None) -> d
         warnings.append("SPREADS_PUBLICATION_ENABLED=false")
     if truthy(env.get("TEAM_TOTALS_PUBLICATION_ENABLED")):
         failures.append("TEAM_TOTALS_PUBLICATION_ENABLED=true")
-    if as_int(env.get("CONTROLLED_FALLBACK_MIN_ODDS_SOURCES")) < 1:
-        failures.append("CONTROLLED_FALLBACK_MIN_ODDS_SOURCES_below_1")
-    if as_int(env.get("CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS")) < 2:
-        failures.append("CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS_below_2")
+    for key in (
+        "CONTROLLED_FALLBACK_MIN_ODDS_SOURCES", "CONTROLLED_FALLBACK_MIN_CONTEXT_SOURCES",
+        "CONTROLLED_FALLBACK_MIN_CONFIRMATION_SOURCES", "CONTROLLED_FALLBACK_MIN_INDEPENDENT_SOURCES",
+        "CONTROLLED_FALLBACK_TIER_A_MIN_ODDS_SOURCES", "CONTROLLED_FALLBACK_TIER_A_MIN_BOOKS",
+        "CONTROLLED_FALLBACK_TIER_A_MIN_CONTEXT_SOURCES", "CONTROLLED_FALLBACK_TIER_B_MIN_ODDS_SOURCES",
+        "CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS", "CONTROLLED_FALLBACK_TIER_B_MIN_CONTEXT_SOURCES",
+    ):
+        if as_int(env.get(key)) < 2:
+            failures.append(f"{key}_below_2")
+    for key in (
+        "CONTROLLED_FALLBACK_REQUIRE_2_BOOKS_FOR_TELEGRAM",
+        "CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM",
+        "CONTROLLED_FALLBACK_REQUIRE_2_CONTEXT_SOURCES_FOR_TELEGRAM",
+        "CONTROLLED_FALLBACK_REQUIRE_INDEPENDENT_SOURCES", "CONTROLLED_FALLBACK_DRY_RUN",
+    ):
+        if not truthy(env.get(key)):
+            failures.append(f"{key}_not_true")
+    for key in (
+        "CONTROLLED_FALLBACK_SEND_TELEGRAM", "CONTROLLED_FALLBACK_TELEGRAM_ENABLED",
+        "CONTROLLED_FALLBACK_SEND_NO_PICK_REPORT", "CONTROLLED_FALLBACK_TELEGRAM_ALLOW_TIER_B",
+        "CONTROLLED_FALLBACK_TIER_B_PUBLISH_ENABLED", "CONTROLLED_FALLBACK_TIER_B_WEIGHTED_SINGLE_LINE_ENABLED",
+    ):
+        if str(env.get(key) or "").lower() not in {"0", "false", "no", "off"}:
+            failures.append(f"{key}_not_false")
     if not truthy(env.get("DAY_INVENTORY_FORCE_PROVIDER_MERGE")) and not truthy(env.get("HARIZON_FAST_INVENTORY_LOCK")):
         failures.append("DAY_INVENTORY_FORCE_PROVIDER_MERGE_false")
     return {
@@ -370,7 +397,7 @@ def compute(policy: dict[str, Any]) -> tuple[dict[str, str], list[dict[str, Any]
     notes = [
         "config/provider_runtime_policy.json is the base provider budget source.",
         "Final per-run grants are applied after this step by scripts/apply_per_run_api_quota_contract.py.",
-        "Only bookies_api is forcibly removed. API-Football and OddsPapi are controlled by per-run free-limit grants.",
+        "Bookies API and SportLogic are retired. API-Football and OddsPapi use per-run free-limit grants.",
         "Context sources do not confirm price; publication requires market depth.",
     ]
     env["ODDS_API_IO_ACCOUNT2_ACTIVE"] = "true" if env_present(["ODDS_API_IO_KEY_2", "ODDS_API_IO_KEY2"]) else "false"

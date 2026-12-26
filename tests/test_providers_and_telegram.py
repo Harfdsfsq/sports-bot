@@ -540,6 +540,8 @@ def test_request_budget_final_env_keeps_strict_publish_contract(monkeypatch):
     monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("MANUAL_CONTROLLED_PUBLISH_ENABLED", "false")
+    monkeypatch.delenv("HARIZON_MANUAL_DRY_RUN", raising=False)
+    monkeypatch.delenv("RUN_MODE", raising=False)
 
     env = final_market_integrity_env()
     check = market_integrity_check(env, "test")
@@ -550,7 +552,11 @@ def test_request_budget_final_env_keeps_strict_publish_contract(monkeypatch):
     assert env["CONTROLLED_FALLBACK_MIN_ODDS_SOURCES"] == "2"
     assert env["CONTROLLED_FALLBACK_TIER_B_MIN_BOOKS"] == "2"
     assert env["CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM"] == "true"
+    assert env["CONTROLLED_FALLBACK_SEND_TELEGRAM"] == "false"
+    assert env["CONTROLLED_FALLBACK_DRY_RUN"] == "true"
     assert check["status"] == "ok"
+    env["CONTROLLED_FALLBACK_MIN_ODDS_SOURCES"] = "1"
+    assert market_integrity_check(env, "test")["status"] == "failed"
 
 
 def test_xg_guard_allows_conservative_total_model(monkeypatch):
