@@ -813,7 +813,7 @@ def top_cut(matches: list[Match], max_matches: int) -> list[Match]:
 
 def enrich_payload_coverage(payload: dict[str, Any]) -> dict[str, Any]:
     matches = payload.get("matches") if isinstance(payload.get("matches"), list) else []
-    counts: Counter[str] = Counter()
+    counts: Counter[str] = Counter({"matches_ready_for_publish": 0})
     for row in matches:
         if not isinstance(row, dict):
             continue
@@ -916,6 +916,10 @@ async def main_async() -> int:
     payload["counts"]["target_matches"] = max_matches
     payload["counts"]["target_shortfall"] = max(0, max_matches - len(selected))
     payload["counts"]["target_full"] = len(selected) >= max_matches
+    # Fresh selection and accumulated discovery cards are different populations.
+    # Neither is a verified count of unique fixtures or publishable predictions.
+    payload["counts"]["fresh_selection_target_shortfall"] = max(0, max_matches - len(selected))
+    payload["counts"]["persisted_inventory_card_shortfall"] = max(0, max_matches - len(payload["matches"]))
     payload["counts"]["matches_raw_before_merge"] = sum(len(v) for v in matches_by_provider.values())
     payload["counts"]["matches_after_core_merge"] = len(merged)
     payload["core_crosswalk"] = {
@@ -933,6 +937,8 @@ async def main_async() -> int:
         "target_matches": max_matches,
         "target_shortfall": max(0, max_matches - len(selected)),
         "target_full": len(selected) >= max_matches,
+        "target_shortfall_basis": "fresh_selection_cards",
+        "persisted_inventory_card_shortfall": payload["counts"]["persisted_inventory_card_shortfall"],
         "inventory_policy": "merge-only top-300 core fixture inventory from odds-api.io, Bzzoiro, SStats and quota-governed SportLogic; deep detail endpoints remain runtime shortlist enrichment",
         "providers": {name: dict(source_meta["attempts"].get(name, {}).get("stats") or {}) for name in CORE_PROVIDERS},
         "counts": dict(payload.get("counts") or {}),

@@ -288,6 +288,7 @@ def install_strict_enrich(core: Any) -> None:
             "matches_with_xg",
             "matches_with_form",
             "matches_ready_for_model",
+            "matches_ready_for_publish",  # No discovery row has publication evidence.
             "matches_with_2plus_core_fixture_sources",
             "matches_with_3_core_fixture_sources",
             "matches_next_6h",
