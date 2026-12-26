@@ -1876,3 +1876,71 @@ def test_research_report_distinguishes_skipped_detail_from_settled_results():
     assert "Старые прогнозы остаются без результата" in text
     assert "ожидают результата: 152; проверено: 0" in text
     assert "источник сообщил о переносе" in text
+
+
+@pytest.mark.parametrize("lead,age,expected", [
+    (90, 10, True),     # near-window quote due during the run
+    (360, 116, True),   # next-window receipt expires in four minutes
+    (360, 90, False),   # still fresh well after the run
+    (244, 10, True),    # 120-minute TTL contracts to 15 at the window boundary
+    (484, 119, True),   # 240-minute TTL contracts to 120 at the next-window boundary
+    (600, 235, False),  # do not spend the prefetch allowance on far-backlog refresh
+])
+def test_quote_refresh_plans_using_projected_ttl_without_retiming_receipts(tmp_path, monkeypatch, lead, age, expected):
+    monkeypatch.setenv("DAILY_OFFER_REFRESH_BUFFER_MINUTES", "8")
+    now = datetime(2026, 10, 3, 0, tzinfo=UTC)
+    registry = DailyMatchRegistry(tmp_path / "registry.json", now)
+    m = match(now, lead, "Prefetch")
+    registry.sync([m])
+    stamp = (now - timedelta(minutes=age)).isoformat()
+    value = [Offer("odds_api_io", "Unibet", "totals", "Under", 1.9, 2.5,
+                   metadata={"fetched_at_utc": stamp})]
+    registry.record("odds_api_io", "offers", [m], {m.match_key: value}, {}, observed_at=now)
+    assert registry.cached("odds_api_io", "offers", m)
+    assert registry.offer_refresh_due("odds_api_io", m) is expected
+    assert (m.match_key in {item.match_key for item in registry.targets("odds_api_io", "offers")}) is expected
+    assert registry.observation(m, "offers") == stamp
+    if expected:
+        # Scheduling is not fetching. The original receipt expires naturally.
+        registry.now += timedelta(minutes=8, seconds=1)
+        assert not registry.cached("odds_api_io", "offers", m)
+
+
+def test_next_window_quote_refresh_preserves_near_priority_and_caps(tmp_path, monkeypatch):
+    monkeypatch.setenv("DAILY_OFFER_REFRESH_BUFFER_MINUTES", "8")
+    monkeypatch.setenv("DAILY_PREFETCH_NEXT_MATCH_LIMIT", "2")
+    now = datetime(2026, 10, 3, 0, tzinfo=UTC)
+    registry = DailyMatchRegistry(tmp_path / "registry.json", now)
+    imminent = match(now, 45, "Near")
+    future = [match(now, 300 + i, f"Future{i}") for i in range(5)]
+    registry.sync([imminent, *future])
+    for m in future:
+        receipt = Offer("odds_api_io", "Unibet", "totals", "Under", 1.9, 2.5,
+                        metadata={"fetched_at_utc": (now - timedelta(minutes=118)).isoformat()})
+        registry.record("odds_api_io", "offers", [m], {m.match_key: [receipt]}, {}, observed_at=now)
+    targets = registry.targets("odds_api_io", "offers", limit=3)
+    assert len(targets) == 3 and targets[0].match_key == imminent.match_key
+    assert all(m.match_key in {item.match_key for item in future} for m in targets[1:])
+    assert len(registry.targets("odds_api_io", "offers", limit=2)) == 2
+    monkeypatch.setenv("DAILY_OFFER_REFRESH_BUFFER_MINUTES", "0")
+    assert [m.match_key for m in registry.targets("odds_api_io", "offers")] == [imminent.match_key]
+
+
+def test_next_window_empty_refresh_does_not_promote_expired_receipt(tmp_path, monkeypatch):
+    monkeypatch.setenv("DAILY_OFFER_REFRESH_BUFFER_MINUTES", "8")
+    now = datetime(2026, 10, 3, 0, tzinfo=UTC)
+    registry = DailyMatchRegistry(tmp_path / "registry.json", now)
+    m = match(now, 360, "Next")
+    registry.sync([m])
+    stamp = (now - timedelta(minutes=118)).isoformat()
+    value = [Offer("sstats_pari", "PARI", "totals", "Under", 1.9, 2.5,
+                   metadata={"fetched_at_utc": stamp})]
+    registry.record("sstats_pari", "offers", [m], {m.match_key: value}, {}, observed_at=now)
+    assert registry.offer_refresh_due("sstats_pari", m)
+    stats = {}
+    registry.record("sstats_pari", "offers", [m], {}, stats, observed_at=now + timedelta(minutes=3),
+                    refresh_keys={m.match_key})
+    assert stats["offer_refresh"]["no_usable_quote"] == 1
+    assert registry.observation(m, "offers") is None
+    assert registry.coverage()["collected_line"] == 1
+    assert registry.coverage()["line"] == 0

@@ -511,10 +511,18 @@ class DailyMatchRegistry:
         return any(self.cached(p, role, match) for p in providers)
 
     def offer_refresh_due(self, provider: str, match: Match, current=None) -> bool:
-        if not timedelta(minutes=30) <= match.commence_time - self.now <= timedelta(hours=4):
-            return False
+        """Plan a refresh before existing quote evidence expires during this run.
+
+        Include the existing next-window prefetch lane (4–8 hours). Its
+        120-minute TTL can elapse between planning and final coverage, just as
+        the near-window 15-minute TTL can. Account for crossing a TTL boundary
+        without extending any quote's actual lifetime or provider limits.
+        """
         buffer = min(14, max(0, int(os.getenv("DAILY_OFFER_REFRESH_BUFFER_MINUTES", "8"))))
         if not buffer:
+            return False
+        projected = self.now + timedelta(minutes=buffer)
+        if match.commence_time - self.now < timedelta(minutes=30) or match.commence_time - projected > timedelta(hours=8):
             return False
         if current is None:
             current = self.cached(provider, "offers", match)
@@ -522,7 +530,7 @@ class DailyMatchRegistry:
             return False
         evidence = self.data["matches"][match_identity(match)]["evidence"][provider + ":offers"]
         stamp = parse_time(evidence["observed_at"])
-        return bool(stamp and self.now - stamp >= offer_ttl(match, self.now) - timedelta(minutes=buffer))
+        return bool(stamp and projected - stamp >= offer_ttl(match, projected))
 
     def targets(self, provider: str, role: str, *, limit: int = 60, eligible=None, bulk=False):
         from app.services.sstats_targeted_history import verified_fixture
