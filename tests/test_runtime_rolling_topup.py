@@ -30,7 +30,7 @@ def _future_match(i: int) -> dict:
     }
 
 
-def test_scope_result_creates_runtime_topup_when_frozen_roster_has_no_future(monkeypatch, tmp_path):
+def test_scope_result_never_replaces_frozen_roster_with_next_day_fixtures(monkeypatch, tmp_path):
     day = tmp_path / "day_inventory"
     out = tmp_path / "exports"
     day.mkdir()
@@ -48,11 +48,28 @@ def test_scope_result_creates_runtime_topup_when_frozen_roster_has_no_future(mon
     (day / "2026-05-31.json").write_text(json.dumps({"date_local": "2026-05-31", "matches": stale_rows}), encoding="utf-8")
     (day / "frozen_inventory_roster_2026-05-31.json").write_text(json.dumps({"date_local": "2026-05-31", "matches": stale_rows}), encoding="utf-8")
 
+    roster = day / "frozen_inventory_roster_2026-05-31.json"
+    original = roster.read_bytes()
     raw_future = [_future_match(i) for i in range(12)]
+    # Even an old topup file or forged same-day label cannot authorize cross-date rows.
+    old_topup = day / "runtime_topup_roster_2026-05-31.json"
+    old_topup.write_text(json.dumps({"date_local": "2026-05-31", "matches": raw_future}))
+    topup_original = old_topup.read_bytes()
+    raw_future.append({**raw_future[0], "date_local": "2026-05-31", "match_key": stale_rows[0]["match_key"]})
+    monkeypatch.setenv("TOP_INVENTORY_RUNTIME_ROLLING_TOPUP_ENABLED", "true")
     scoped, report = scope._scope_result("fetch_matches", raw_future, now_utc=datetime(2026, 5, 31, 15, 34, tzinfo=timezone.utc))
-
-    assert len(scoped) == 12
-    assert report["runtime_topup_report"]["created"] is True
-    topup = json.loads((day / "runtime_topup_roster_2026-05-31.json").read_text(encoding="utf-8"))
-    assert len(topup["matches"]) == 12
-    assert topup["matches"][0]["home_team"].startswith("Future Home")
+    assert scoped == []
+    assert report["inventory_rows"] == 300
+    assert report["runtime_topup_report"]["created"] is False
+    assert report["fail_open"] is False
+    assert roster.read_bytes() == original
+    assert old_topup.read_bytes() == topup_original
+    # Without a verified roster, neither admit raw rows nor wipe existing state.
+    roster.unlink()
+    (day / "2026-05-31.json").unlink()
+    state = day / "progressive_coverage_state.json"
+    state.write_text(json.dumps({"matches": {"record": stale_rows[0]}}))
+    saved = state.read_bytes()
+    scoped, report = scope._scope_result("fetch_matches", raw_future)
+    assert scoped == []
+    assert state.read_bytes() == saved

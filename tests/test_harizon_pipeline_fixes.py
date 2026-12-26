@@ -107,7 +107,7 @@ def test_line_guard_ingests_watchlist_diagnostic_snapshots(tmp_path, monkeypatch
     assert history["lines"]
 
 
-def test_market_family_guard_keeps_b_tier_candidate_factory_rows(monkeypatch):
+def test_market_family_guard_rejects_one_source_even_under_legacy_relief(monkeypatch):
     from app.services import market_family_publication_guard as guard
 
     candidate = {
@@ -120,25 +120,27 @@ def test_market_family_guard_keeps_b_tier_candidate_factory_rows(monkeypatch):
     monkeypatch.setenv("PUBLICATION_REQUIRE_MIN_ODDS_SOURCES", "true")
     monkeypatch.setenv("PUBLICATION_MIN_ODDS_SOURCES", "2")
 
-    kept, blocked = guard._filter_candidates([candidate], enforce_min_odds=False)
-    assert kept == [candidate]
-    assert blocked == []
-
-    kept_publish, blocked_publish = guard._filter_candidates([candidate], enforce_min_odds=True)
-    assert kept_publish == []
-    assert blocked_publish
-    assert "insufficient_publication_odds_sources" in blocked_publish[0]["reason"]
+    kept, blocked = guard._filter_candidates([candidate])
+    assert kept == []
+    assert 'insufficient_publication_odds_sources' in blocked[0]['reason']
+    monkeypatch.setenv("PUBLICATION_REQUIRE_MIN_ODDS_SOURCES", "false")
+    monkeypatch.setenv("PUBLICATION_MIN_ODDS_SOURCES", "1")
+    assert guard._filter_candidates([candidate])[0] == []
 
 
-def test_market_family_guard_telegram_odds_text_respects_fallback_env(monkeypatch):
+def test_market_family_guard_telegram_odds_text_cannot_authorize_delivery(monkeypatch):
     from app.services import market_family_publication_guard as guard
 
     text = "🎯 Ставка: Тотал меньше 2.5\nodds sources 1"
     monkeypatch.setenv("CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM", "false")
-    assert "telegram_insufficient_odds_sources:1<2" not in guard._text_block_reasons(text)
-
+    assert "telegram_insufficient_odds_sources:1<2" in guard._text_block_reasons(text)
     monkeypatch.setenv("CONTROLLED_FALLBACK_REQUIRE_2_ODDS_SOURCES_FOR_TELEGRAM", "true")
     assert "telegram_insufficient_odds_sources:1<2" in guard._text_block_reasons(text)
+    assert 'legacy_pick_text_not_publication_evidence' in guard._text_block_reasons(text.replace('1', '9'))
+    response = guard._fake_response("https://api.telegram.org/botTEST/sendMessage", ["blocked"])
+    assert response.status_code == 403
+    assert response.json()['ok'] is False
+    assert 'result' not in response.json()
 
 
 def test_sportlogic_active_odds_embedded_game_fallback_filters_requested_date(monkeypatch):
@@ -187,104 +189,119 @@ def test_sportlogic_active_odds_embedded_game_fallback_filters_requested_date(mo
     assert stats["active_odds_recovered_fixtures"] == 1
 
 
-def test_controlled_fallback_guard_prefers_candidate_confirmed_movement(monkeypatch):
-    import scripts.publish_controlled_fallback_guarded as guarded
-
-    candidate = {
+def _movement_candidate(now, minutes=240):
+    return {
         "match_key": "soccer|jazz|salpa|2026-05-28",
-        "family": "totals",
-        "selection": "Меньше 2.5",
-        "point": 2.5,
-        "line_movement_guard": {
-            "passed": True,
-            "status": "movement_confirmed",
-            "line_movement_lifecycle_status": "movement_confirmed",
-            "reasons": [],
-        },
-        "source_summary": {
-            "line_movement_lifecycle_status": "movement_confirmed",
-            "publication_lifecycle_status": "movement_ready",
-        },
-    }
-    metrics = {}
-
-    movement = guarded.controlled_line_movement_report_guarded(candidate, metrics)
-
-    assert movement["passed"] is True
-    assert movement["status"] == "movement_confirmed"
-    assert metrics["line_movement"]["status"] == "movement_confirmed"
-
-
-def test_controlled_fallback_guard_ignores_stale_windowed_block_when_candidate_movement_confirmed(tmp_path, monkeypatch):
-    import scripts.publish_controlled_fallback_guarded as guarded
-
-    monkeypatch.setattr(guarded, "ROOT", tmp_path)
-    export_dir = tmp_path / ".data" / "exports"
-    export_dir.mkdir(parents=True)
-    (export_dir / "latest-windowed-core-publication-filter.json").write_text(
-        '{"blocked_sample":[{"match_key":"soccer|jazz|salpa|2026-05-28","family":"totals","selection":"Меньше 2.5","point":2.5,"coverage":{"reject_reasons":["needs_next_cron_line_movement_recheck"],"movement":{"reason":"needs_next_cron_line_movement_recheck"}}}]}',
-        encoding="utf-8",
-    )
-    candidate = {
-        "match_key": "soccer|jazz|salpa|2026-05-28",
-        "family": "totals",
-        "selection": "Меньше 2.5",
-        "point": 2.5,
-        "line_movement_guard": {"passed": True, "status": "movement_confirmed", "reasons": []},
+        "family": "totals", "selection": "Under 2.5", "point": 2.5,
+        "commence_time": (now + timedelta(minutes=minutes)).isoformat(),
+        "bookmaker": "Unibet", "odds": 2.0, "ev_pct": 5.0, "edge_pct": 3.0,
     }
 
-    assert guarded._windowed_movement_reasons(candidate) == []
+
+def _movement_settings(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setenv("LINE_MOVEMENT_STATE_PATH", str(tmp_path / "lines.json"))
+    monkeypatch.setenv("LINE_MOVEMENT_USE_SCHEDULED_CRON", "true")
+    monkeypatch.setenv("LINE_MOVEMENT_CRON_INTERVAL_MINUTES", "120")
+    monkeypatch.setenv("LINE_MOVEMENT_MIN_RECHECK_MINUTES", "60")
+    monkeypatch.setenv("LINE_MOVEMENT_MIN_LEAD_MINUTES", "30")
+    monkeypatch.setenv("LINE_MOVEMENT_MAX_ADVERSE_DRIFT_PCT", "3")
+    monkeypatch.setenv("APP_TIMEZONE", "Europe/Moscow")
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.delenv("HARIZON_RUN_ID", raising=False)
+    return SimpleNamespace(line_movement_next_run_minutes=120)
 
 
-def test_controlled_fallback_final_cron_allows_candidate_after_line_recheck(monkeypatch):
-    import scripts.publish_controlled_fallback_guarded as guarded
+def test_controlled_fallback_wrapper_cannot_enable_delivery_or_enrichment(monkeypatch, tmp_path):
+    import os
+    from scripts import publish_controlled_fallback_guarded as guarded
+    from scripts import publish_controlled_fallback_guarded_v20 as v20
+    monkeypatch.chdir(tmp_path)
+    for key in guarded.PAPER_ENV:
+        monkeypatch.setenv(key, "false" if "DRY_RUN" in key else "true")
+    monkeypatch.setenv("ODDS_API_IO_MAX_HTTP_REQUESTS_PER_RUN", "3")
+    calls = []
 
-    now = datetime.now(UTC)
-    candidate = {
-        "match_key": "soccer|jazz|salpa|2026-05-28",
-        "family": "totals",
-        "selection": "Under 2.5",
-        "point": 2.5,
-        "commence_time": (now + timedelta(hours=4)).isoformat(),
-    }
-    monkeypatch.setattr(guarded, "_next_scheduled_run_at", lambda current, interval: current + timedelta(hours=1))
-    monkeypatch.setattr(guarded, "_line_state_has_previous_recheck", lambda row, current: True)
+    def diagnostic():
+        assert not guarded.base.fallback_delivery_allowed()
+        assert os.environ["ODDS_API_IO_MAX_HTTP_REQUESTS_PER_RUN"] == "3"
+        assert all(os.environ[k] == v for k, v in guarded.PAPER_ENV.items())
+        calls.append(True)
+        return 0
 
-    assert guarded._final_cron_recheck_reasons(candidate) == []
-
-
-def test_controlled_fallback_final_window_allows_last_check_without_prior_snapshot(monkeypatch):
-    import scripts.publish_controlled_fallback_guarded as guarded
-
-    now = datetime.now(UTC)
-    candidate = {
-        "match_key": "soccer|jazz|salpa|2026-05-28",
-        "family": "totals",
-        "selection": "Under 2.5",
-        "point": 2.5,
-        "commence_time": (now + timedelta(minutes=45)).isoformat(),
-    }
-    monkeypatch.setattr(guarded, "_next_scheduled_run_at", lambda current, interval: current + timedelta(hours=2))
-    monkeypatch.setattr(guarded, "_line_state_has_previous_recheck", lambda row, current: False)
-
-    assert guarded._final_cron_recheck_reasons(candidate) == []
+    monkeypatch.setattr(guarded.base, "main", diagnostic)
+    assert guarded.main() == v20.main() == 0
+    assert calls == [True, True]
+    assert os.environ["PUBLISH_DRY_RUN"] == "false"
+    assert not list(tmp_path.iterdir())
 
 
-def test_controlled_fallback_waits_for_next_cron_until_line_recheck(monkeypatch):
-    import scripts.publish_controlled_fallback_guarded as guarded
+def test_native_movement_does_not_trust_candidate_confirmed_flag(monkeypatch, tmp_path):
+    from app.services.line_movement_state import evaluate_and_record_line_movement
+    settings = _movement_settings(monkeypatch, tmp_path)
+    now = datetime(2026, 5, 28, 12, 0, tzinfo=UTC)
+    row = _movement_candidate(now)
+    row["line_movement_guard"] = {"passed": True, "status": "movement_confirmed"}
+    result = evaluate_and_record_line_movement(row, settings, now=now)
+    assert result["status"] == "awaiting_next_run"
+    assert result["passed"] is False
 
-    now = datetime.now(UTC)
-    candidate = {
-        "match_key": "soccer|jazz|salpa|2026-05-28",
-        "family": "totals",
-        "selection": "Under 2.5",
-        "point": 2.5,
-        "commence_time": (now + timedelta(hours=4)).isoformat(),
-    }
-    monkeypatch.setattr(guarded, "_next_scheduled_run_at", lambda current, interval: current + timedelta(hours=1))
-    monkeypatch.setattr(guarded, "_line_state_has_previous_recheck", lambda row, current: False)
 
-    reasons = guarded._final_cron_recheck_reasons(candidate)
+def test_native_movement_confirmed_only_from_recorded_later_quote(monkeypatch, tmp_path):
+    from app.services.line_movement_state import evaluate_and_record_line_movement
+    settings = _movement_settings(monkeypatch, tmp_path)
+    now = datetime(2026, 5, 28, 12, 0, tzinfo=UTC)
+    row = _movement_candidate(now)
+    assert not evaluate_and_record_line_movement(row, settings, now=now)["passed"]
+    assert evaluate_and_record_line_movement(row, settings, now=now + timedelta(minutes=70))["status"] == "movement_confirmed"
 
-    assert "controlled_fallback_next_regular_run_before_kickoff" in reasons
-    assert "controlled_fallback_missing_line_recheck" in reasons
+
+def test_last_window_adverse_movement_remains_blocked(monkeypatch, tmp_path):
+    from app.services.line_movement_state import evaluate_and_record_line_movement
+    settings = _movement_settings(monkeypatch, tmp_path)
+    now = datetime(2026, 5, 28, 12, 0, tzinfo=UTC)
+    row = _movement_candidate(now, minutes=180)
+    evaluate_and_record_line_movement(row, settings, now=now)
+    row["odds"] = 2.25
+    result = evaluate_and_record_line_movement(row, settings, now=now + timedelta(minutes=130))
+    assert result["status"] == "movement_failed"
+    assert result["passed"] is False
+
+
+def test_native_movement_waits_for_later_snapshot_not_same_run(monkeypatch, tmp_path):
+    from app.services.line_movement_state import evaluate_and_record_line_movement
+    settings = _movement_settings(monkeypatch, tmp_path)
+    now = datetime(2026, 5, 28, 12, 0, tzinfo=UTC)
+    row = _movement_candidate(now)
+    monkeypatch.setenv("GITHUB_RUN_ID", "test-run")
+    evaluate_and_record_line_movement(row, settings, now=now)
+    result = evaluate_and_record_line_movement(row, settings, now=now + timedelta(minutes=70))
+    assert result["status"] == "awaiting_next_run"
+    assert not result["passed"]
+
+
+def test_legacy_wrapper_actual_empty_paper_run_has_no_delivery(monkeypatch, tmp_path):
+    import httpx
+    import requests
+    from scripts import publish_controlled_fallback_guarded as guarded
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CONTROLLED_FALLBACK_ENABLED", "true")
+    monkeypatch.setenv("CONTROLLED_FALLBACK_SEND_TELEGRAM", "true")
+    monkeypatch.setenv("CONTROLLED_FALLBACK_TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("CONTROLLED_FALLBACK_SEND_NO_PICK_REPORT", "true")
+    monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
+    monkeypatch.setenv("CONTROLLED_FALLBACK_DRY_RUN", "false")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("legacy paper run must not contact a provider or Telegram")
+
+    monkeypatch.setattr(httpx.Client, "send", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    monkeypatch.setattr(requests.sessions.Session, "send", forbidden)
+    assert guarded.main() == 0
+    report = json.loads((tmp_path / ".data/exports/latest-controlled-fallback-report.json").read_text())
+    assert report["dry_run"] is True
+    assert report["published"] is False
+    assert report["candidates_seen"] == 0
+    assert not (tmp_path / ".data/fallback-sent-index.json").exists()

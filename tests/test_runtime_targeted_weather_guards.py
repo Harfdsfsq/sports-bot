@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 
-def test_runtime_chain_installs_targeted_patch():
+def test_legacy_runtime_chain_does_not_restore_retired_targeted_patch():
     from app.services import runtime_startup_chain
 
-    assert "app.services.targeted_enrichment_runtime_patch" in runtime_startup_chain.MODULES
-    assert runtime_startup_chain.MODULES.index("app.services.weather_location_guard_runtime_patch") < runtime_startup_chain.MODULES.index("app.services.api_matching_quality_runtime_guard")
+    assert "app.services.targeted_enrichment_runtime_patch" not in runtime_startup_chain.MODULES
+    assert "app.services.weather_location_guard_runtime_patch" not in runtime_startup_chain.MODULES
 
 
 def test_weather_guard_rejects_team_name_fallback(monkeypatch):
