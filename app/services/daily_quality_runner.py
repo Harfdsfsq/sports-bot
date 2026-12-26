@@ -123,6 +123,7 @@ class DailyQualityRunner(PredictionRunner):
         self.telegram.live_admission = self._live_admission
         self.registry = DailyMatchRegistry(Path(".data/daily_quality/registry.json"), datetime.now(UTC))
         self.work_plan = {}
+        self.pari_verified_bindings = {}
         self.daily_rejections = Counter()
         self.selected_daily = []
         self.clv_recovered = (
@@ -353,7 +354,7 @@ class DailyQualityRunner(PredictionRunner):
                     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                         stats["research_closing_error_type"] = type(exc).__name__
             if name == "sstats_pari":
-                from app.providers.sstats_pari_daily import info, matches_fixture
+                from app.providers.sstats_pari_daily import fixture_binding_audit, info, matches_fixture
                 from app.services.fixture_identity import direct_fixture_identity
 
                 bindings = preview.get("verified_fixture_bindings") or {}
@@ -375,6 +376,11 @@ class DailyQualityRunner(PredictionRunner):
                         old = entry["provider_ids"].get(name)
                         if old is None or str(old) == sid:
                             entry["provider_ids"][name] = sid
+                            receipt = fixture_binding_audit(match, binding, datetime.now(UTC))
+                            if receipt:
+                                if not hasattr(self, "pari_verified_bindings"):
+                                    self.pari_verified_bindings = {}
+                                self.pari_verified_bindings[match_identity(match)] = receipt
                         else:
                             self.registry.data["issues"].append(
                                 {"kind": "provider_id_conflict", "provider": name, "match_id": match_identity(match)}
@@ -822,6 +828,7 @@ class DailyQualityRunner(PredictionRunner):
         )
 
     async def run_once(self):
+        self.pari_verified_bindings = {}
         try:
             price_watch = await self._watch_pre_kickoff_prices()
             summary = await super().run_once()
@@ -1106,6 +1113,7 @@ class DailyQualityRunner(PredictionRunner):
                     "date_local": self.registry.date,
                     "run_id": os.getenv("GITHUB_RUN_ID"),
                     "assignments": self.work_plan,
+                    "pari_verified_bindings": getattr(self, "pari_verified_bindings", {}),
                     "issues": self.registry.data["issues"],
                 },
             )

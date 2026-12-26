@@ -152,6 +152,63 @@ def prematch(row):
     return r.get("status") in {"NotStarted", "WillStartSoon"} and not r.get("isDeleted")
 
 
+def fixture_binding_preview(row, observed):
+    return {
+        **identity(row),
+        "event_id": str(info(row).get("eventId") or ""),
+        "observed_at": observed.isoformat() if observed else None,
+        "provider_event": {"matchInfo": info(row)},
+    }
+
+
+def fixture_binding_audit(match, binding, now):
+    """Return only the witnessed fixture and numeric identity mappings for audit."""
+    from app.services.daily_match_registry import match_identity
+
+    event = binding.get("provider_event") or {}
+    event_info = info(event)
+    sid = str(binding.get("event_id") or "")
+    observed = parse_time(binding.get("observed_at"))
+    kickoff = parse_time(event_info.get("startDate"))
+    if (
+        not sid.isdecimal() or int(sid) <= 0 or str(event_info.get("eventId")) != sid
+        or not observed or not kickoff or observed > now or observed >= kickoff
+        or not prematch(event) or not matches_fixture(match, event)
+    ):
+        return None
+
+    def mappings(raw):
+        raw = raw if isinstance(raw, dict) else {}
+        result = {}
+        for provider in ("sstats", "sapi"):
+            values = raw.get(provider)
+            values = values if isinstance(values, list) else [values]
+            valid = [str(x) for x in values if type(x) in (str, int) and str(x).isdecimal() and int(x) > 0]
+            if valid:
+                result[provider] = valid
+        return result
+
+    def team(side):
+        raw = event_info.get(side + "Team") or {}
+        if not isinstance(raw, dict):
+            return {"name": raw if isinstance(raw, str) else None, "mappings": {}}
+        return {"name": raw.get("name"), "mappings": mappings(raw.get("mappings"))}
+
+    return {
+        "match_id": match_identity(match),
+        "registry_home": match.home_team,
+        "registry_away": match.away_team,
+        "registry_kickoff_utc": match.commence_time.isoformat(),
+        "provider_event_id": sid,
+        "observed_at_utc": observed.isoformat(),
+        "provider_kickoff_utc": kickoff.isoformat(),
+        "provider_status": event_info.get("status"),
+        "provider_home": team("home"),
+        "provider_away": team("away"),
+        "provider_game_mappings": mappings(event_info.get("mappings")),
+    }
+
+
 class SStatsPariDailyProvider:
     def __init__(self, settings):
         self.api_key = str(getattr(settings, "sstats_api_key", "") or "")
@@ -246,6 +303,7 @@ class SStatsPariDailyProvider:
 
             rows = []
             observed_by_id = {}
+            observed_by_row = {}
             failed_list_days = set()
             stats["bulk_quotes_matches"] = 0
             stats["detail_requests_avoided"] = 0
@@ -276,6 +334,7 @@ class SStatsPariDailyProvider:
                     rows.extend(page)
                     for event in page:
                         observed_by_id[str(info(event).get("eventId"))] = observed
+                        observed_by_row[id(event)] = observed
                     offset += len(page)
                     # Documented schema capitalizes TotalCount. Do not trust count,
                     # which describes only this page, or a server-capped short page.
@@ -325,11 +384,9 @@ class SStatsPariDailyProvider:
                         skip("no_unique_fixture")
                     continue
                 selected.append((match, found[0]))
-                preview["verified_fixture_bindings"][match.match_key] = {
-                    **identity(found[0]),
-                    "event_id": str(info(found[0]).get("eventId") or ""),
-                    "provider_event": {"matchInfo": info(found[0])},
-                }
+                preview["verified_fixture_bindings"][match.match_key] = fixture_binding_preview(
+                    found[0], observed_by_row.get(id(found[0]))
+                )
             # One source event must not become two independent fixture receipts.
             # Prefer a unique exact provider spelling; ties remain unresolved.
             groups = {}

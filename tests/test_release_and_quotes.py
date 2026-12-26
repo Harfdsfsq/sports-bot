@@ -404,6 +404,41 @@ def test_native_pari_discovery_binds_ids_without_fabricating_second_quote(tmp_pa
     result, _, _ = asyncio.run(r._fetch_provider(r.sstats_pari, "fetch_offers", r.inventory_matches, empty_data={}))
     assert len(result) == 1
     assert all(e["provider_ids"]["sstats_pari"] == "42" for e in r.registry.data["matches"].values())
+    assert set(r.pari_verified_bindings) == {match_identity(m), match_identity(alias)}
+    assert all(x["provider_event_id"] == "42" and x["provider_home"]["name"] == "Arsenal"
+               and x["observed_at_utc"] for x in r.pari_verified_bindings.values())
     assert not r.registry.cached("sstats_pari", "offers", alias)
     r.registry.sync([m, alias])
     assert len(r.registry.matches()) == 1
+
+
+def test_pari_binding_audit_requires_real_observation_and_verified_fixture():
+    from copy import deepcopy
+
+    from app.providers.sstats_pari_daily import fixture_binding_audit, fixture_binding_preview
+    from tests.test_native_data_expansion import pari_row
+
+    now = datetime.now(UTC)
+    m = fixture(now)
+    row = pari_row(now)
+    info = row["matchInfo"]
+    info["mappings"] = {"sstats": 123, "unknown": "do not export"}
+    info["homeTeam"]["mappings"] = {"sstats": [456], "other": "do not export"}
+    observed = now - timedelta(seconds=2)
+    raw = fixture_binding_preview(row, observed)
+    receipt = fixture_binding_audit(m, raw, now)
+    assert receipt["observed_at_utc"] == observed.isoformat()
+    assert receipt["provider_game_mappings"] == {"sstats": ["123"]}
+    assert receipt["provider_home"]["mappings"] == {"sstats": ["456"]}
+    assert "do not export" not in repr(receipt)
+    for field, value in (("observed_at", None), ("observed_at", (now + timedelta(seconds=2)).isoformat()),
+                         ("event_id", "43")):
+        bad = deepcopy(raw)
+        bad[field] = value
+        assert fixture_binding_audit(m, bad, now) is None
+    wrong = deepcopy(raw)
+    wrong["provider_event"]["matchInfo"]["awayTeam"]["name"] = "Unrelated"
+    assert fixture_binding_audit(m, wrong, now) is None
+    finished = deepcopy(raw)
+    finished["provider_event"]["matchInfo"]["status"] = "Finished"
+    assert fixture_binding_audit(m, finished, now) is None
