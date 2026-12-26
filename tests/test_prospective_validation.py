@@ -83,6 +83,8 @@ def test_forward_cohort_can_validate_challenger_but_never_other_live_model():
     report = evaluate(h, NOW, rules=rules, code_hash="test", clv=clv)
     assert report["status"] == "validated_for_review"
     assert report["metrics"]["bets"] == 24 and report["clv_measured"] == 24
+    assert report["metrics"]["wins"] == 24 and report["metrics"]["hit_rate_pct"] == 100
+    assert report["metrics"]["losses"] == report["metrics"]["pushes"] == 0
     assert not report["live_ready"]
     assert not live_admission(report, GOAL_MODEL_VERSION, NOW)[0]
 
@@ -149,3 +151,42 @@ def test_same_fixture_alias_cannot_replace_earlier_losing_forecast():
     h.data["priced_totals_trials"].append(later)
     report = evaluate(h, NOW, rules=rules, code_hash="test", clv=clv)
     assert report["cohort"] == 24 and report["metrics"]["paper_pnl"] < 24 * 0.9
+
+
+def test_forward_outcomes_and_hit_rate_match_frozen_profit_cohort():
+    from scripts.send_daily_quality_report import render
+
+    h, rules, clv = cohort()
+    rows = h.data["priced_totals_trials"]
+    model = rules["primary_strategy"]
+    rows[0]["total"] = 1  # loss
+    rows[1]["picks"][model]["point"] = 3.0  # push
+    rows[2]["status"] = "pending"  # not counted in settled picks
+    rows[3]["picks"][model] = None  # comparison observation, not a pick
+    original = deepcopy(h.data)
+    report = evaluate(h, NOW, rules=rules, code_hash="test", clv=clv)
+    metrics = report["metrics"]
+    assert (metrics["wins"], metrics["losses"], metrics["pushes"], metrics["bets"]) == (20, 1, 1, 22)
+    assert metrics["hit_rate_pct"] == pytest.approx(100 * 20 / 21)
+    assert metrics["paper_pnl"] == pytest.approx(17.0)
+    assert h.data == original
+    text = render({"dry_run": True, "prospective_validation": report})
+    assert "выигрыши 20, проигрыши 1, возвраты 1" in text
+    assert "проходимость без возвратов 95.24%" in text
+    assert "PnL +17.00 ед., ROI +77.27%" in text
+    old_report = {"metrics": {"bets": 22, "roi_pct": None, "paper_pnl": 0.0}}
+    old_text = render({"dry_run": True, "prospective_validation": old_report})
+    assert "проходимость без возвратов" not in old_text
+    assert "Независимая тестовая доходность:" not in old_text
+
+
+def test_forward_all_push_cohort_has_no_decided_hit_rate():
+    h, rules, clv = cohort()
+    model = rules["primary_strategy"]
+    for row in h.data["priced_totals_trials"]:
+        row["picks"][model]["point"] = 3.0
+    metrics = evaluate(h, NOW, rules=rules, code_hash="test", clv=clv)["metrics"]
+    assert metrics["bets"] == metrics["pushes"] == 24
+    assert metrics["wins"] == metrics["losses"] == 0
+    assert metrics["hit_rate_pct"] is None
+    assert metrics["paper_pnl"] == metrics["roi_pct"] == 0

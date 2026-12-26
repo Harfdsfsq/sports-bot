@@ -310,8 +310,19 @@ def render(summary):
     if validation:
         metrics = validation.get("metrics") or {}
         lines.append(
-            f"Проверка на новых матчах: стратегия {validation.get('primary_strategy', 'не определена')}; завершено {metrics.get('bets', 0)}, игровых дней {metrics.get('days', 0)}. Статус: {validation.get('status', 'нет данных')}."
+            f"Проверка на новых матчах: стратегия {validation.get('primary_strategy', 'не определена')}; завершено {metrics.get('bets', 'нет данных')}, игровых дней {metrics.get('days', 'нет данных')}. Статус: {validation.get('status', 'нет данных')}."
         )
+        counts = [metrics.get(k) for k in ("wins", "losses", "pushes")]
+        if all(type(value) is int and value >= 0 for value in counts) and sum(counts) == metrics.get("bets"):
+            wins, losses, pushes = counts
+            rate = f"{100 * wins / (wins + losses):.2f}%" if wins + losses else "нет решённых исходов"
+            lines.append(
+                f"Независимая тестовая выборка: выигрыши {wins}, проигрыши {losses}, возвраты {pushes}; "
+                f"проходимость без возвратов {rate}."
+            )
+        roi, pnl = metrics.get("roi_pct"), metrics.get("paper_pnl")
+        if type(roi) in (float, int) and type(pnl) in (float, int):
+            lines.append(f"Независимая тестовая доходность: PnL {pnl:+.2f} ед., ROI {roi:+.2f}%.")
         if not validation.get("live_ready"):
             lines.append(
                 "Реальные публикации закрыты до подтверждения модели; исторический плюс другой стратегии не даёт автоматического допуска."

@@ -301,7 +301,14 @@ def summarize(rows):
                 pnl.append(pick["odds"] - 1 if difference > 0 else -1 if difference < 0 else 0.0)
                 days.add(row["kickoff"][:10])
                 profit_groups[row["kickoff"][:10]].append(pnl[-1])
+        wins = sum(value > 0 for value in pnl)
+        losses = sum(value < 0 for value in pnl)
+        pushes = len(pnl) - wins - losses
         metrics[name] = {
+            "wins": wins,
+            "losses": losses,
+            "pushes": pushes,
+            "hit_rate_pct": 100 * wins / (wins + losses) if wins + losses else None,
             "paired_count": len(pairs),
             "brier": mean(p[0] for p in pairs) if pairs else None,
             "market_brier": mean(p[1] for p in pairs) if pairs else None,
