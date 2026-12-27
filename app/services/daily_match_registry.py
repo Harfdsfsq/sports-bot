@@ -138,6 +138,16 @@ class DailyMatchRegistry:
         from app.services.fixture_identity import same_team_identity
         from app.services.reviewed_fixture_aliases import fixture_view, scoped_fixture_alias_match
 
+        def bound_fixture(row, provider_ids):
+            # Registry IDs are authoritative after reconciliation; nested discovery
+            # metadata may not include a verified binding yet. Keep raw kickoff
+            # text so the scoped alias guard still requires an explicit timezone.
+            return {**row, "metadata": {
+                **(row.get("metadata") or {}),
+                "provider_source_ids": provider_ids,
+                "day_inventory_source_ids": provider_ids,
+            }}
+
         entries = self.data["matches"]
         keys = list(entries)
         for index, keep in enumerate(keys):
@@ -155,7 +165,9 @@ class DailyMatchRegistry:
                 shared = any(
                     str(ids[p]) == str(incoming[p]) and str(ids[p]).strip() for p in ids.keys() & incoming.keys()
                 )
-                scoped = scoped_fixture_alias_match(a, fixture_view(b))
+                scoped = scoped_fixture_alias_match(
+                    bound_fixture(a, ids), fixture_view(bound_fixture(b, incoming))
+                )
                 if not shared and not scoped and not any(
                     frozenset((a[side].lower(), b[side].lower())) in reviewed for side in ("home_team", "away_team")
                 ):

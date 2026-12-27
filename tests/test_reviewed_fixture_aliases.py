@@ -189,3 +189,24 @@ def test_witnessed_single_fixture_scope_never_generalizes_to_other_matches(tmp_p
     assert len(registry.matches()) == 1
     assert not registry.has_role(registry.matches()[0], "offers")
     assert not registry.data["published"]
+
+
+@pytest.mark.parametrize("registered_id, expected", [("1657508", 1), ("99999", 2)])
+def test_reviewed_country_uses_current_registry_binding_not_stale_discovery(tmp_path, registered_id, expected):
+    first, second = matches("Wydad Casablanca", "Hassania d'Agadir", "Wydad AC", "Hassania Union Sport Agadir")
+    start = datetime(2026, 12, 27, 18, tzinfo=UTC)
+    first = replace(first, commence_time=start, league_name="Botola Pro")
+    second = replace(second, commence_time=start, league_name="Morocco - Botola Pro D1")
+    first.metadata["sstats_fixture"].update(id=1657508, date=start.isoformat())
+    first.metadata["sstats_fixture"]["season"]["league"]["country"]["code"] = "MA"
+    first.metadata["provider_source_ids"] = {"bzzoiro": "657403"}
+    second.metadata["provider_source_ids"] = {"odds_api_io": "77867136"}
+    registry = DailyMatchRegistry(tmp_path / "registry.json", start - timedelta(hours=2))
+    registry.sync([first, second])
+    assert len(registry.matches()) == 2  # unqualified league without a verified SStats ID
+    entry = registry.data["matches"][match_identity(first)]
+    entry["provider_ids"]["sstats"] = registered_id
+    registry._merge_exact_alias_duplicates()
+    assert len(registry.matches()) == expected
+    assert not registry.data["published"]
+    assert entry["match"]["metadata"]["provider_source_ids"]["bzzoiro"] == "657403"
