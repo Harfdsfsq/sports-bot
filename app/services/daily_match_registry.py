@@ -324,6 +324,60 @@ class DailyMatchRegistry:
         superseded = self.rescheduled_fixture_records()
         return [self._match_from_entry(entry) for key, entry in self.data["matches"].items() if key not in superseded]
 
+    def inventory_reconciliation(self, loaded: list[Match]) -> dict:
+        """Explain the current-day input-to-registry count without admitting anything.
+
+        Counts describe existing identity keys and aliases, not an independent
+        determination of how many real fixtures were played. Superseded records
+        and registry-only carryovers are separate from alias consolidation.
+        """
+        entries = self.data["matches"]
+        aliases = self.data.get("aliases", {})
+        superseded = self.rescheduled_fixture_records()
+        active = {
+            key for key, entry in entries.items()
+            if key not in superseded
+            and (kickoff := parse_time(entry["match"]["commence_time"])) is not None
+            and kickoff.astimezone(TZ).date().isoformat() == self.date
+        }
+        input_keys = [
+            match_identity(match) for match in loaded
+            if match.commence_time.astimezone(TZ).date().isoformat() == self.date
+        ]
+        direct = alias_rows = unmapped = superseded_rows = 0
+        mapped = set()
+        for key in input_keys:
+            alias = aliases.get(key)
+            target = alias if alias in entries else key
+            if target in superseded:
+                superseded_rows += 1
+            elif target not in active:
+                unmapped += 1
+            else:
+                mapped.add(target)
+                if target != key:
+                    alias_rows += 1
+                else:
+                    direct += 1
+        extras = active - mapped
+        return {
+            "date_local": self.date,
+            "basis": "existing_registry_identity_and_alias_mapping",
+            "loaded_rows": len(input_keys),
+            "other_day_loaded_rows": len(loaded) - len(input_keys),
+            "unique_loaded_identity_keys": len(set(input_keys)),
+            "repeated_loaded_identity_rows": len(input_keys) - len(set(input_keys)),
+            "direct_mapped_rows": direct,
+            "alias_mapped_rows": alias_rows,
+            "superseded_rows": superseded_rows,
+            "unmapped_rows": unmapped,
+            "mapped_active_registry_cards": len(mapped),
+            "mapped_row_consolidation": direct + alias_rows - len(mapped),
+            "registry_only_cards": len(extras),
+            "registry_only_match_ids": sorted(extras),
+            "active_registry_cards": len(active),
+        }
+
     def actionable_gaps(self):
         rows = []
         conflicts = self.runtime_conflicts()

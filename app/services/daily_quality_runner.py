@@ -236,6 +236,7 @@ class DailyQualityRunner(PredictionRunner):
             ]
         )
         self.inventory_matches = self.registry.runtime_matches()
+        stats["inventory_reconciliation"] = self.registry.inventory_reconciliation(matches)
         stats["runtime_identity_quarantined"] = sum(len(rows) for rows in self.registry.runtime_conflicts().values())
         if not self.inventory_matches:
             raise RuntimeError("Current Moscow day inventory is empty; rebuild inventory")
