@@ -400,16 +400,37 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
     async with BudgetedAsyncClient(
         timeout=float(os.getenv("BZZOIRO_TIMEOUT_SECONDS") or 20.0), headers=headers
     ) as client:
+        async def request_page(url: str, params: dict[str, Any]) -> httpx.Response:
+            stats["requests"] += 1
+            try:
+                return await client.get(url, params=params)
+            except httpx.TimeoutException as exc:
+                # One retry for the entire discovery pass, within the existing
+                # request cap and BudgetedAsyncClient quota. Repeat the exact
+                # page; do not retry quota/HTTP errors or extend the build deadline.
+                if stats.get("timeout_retries", 0) or stats["requests"] >= max_requests:
+                    raise
+                stats["response_errors"] += 1
+                stats["timeout_retries"] = 1
+                stats["timeout_retry"] = {
+                    "endpoint": url.rstrip("/").rsplit("/", 1)[-1],
+                    "offset": params["offset"],
+                    "error": type(exc).__name__,
+                }
+                stats["requests"] += 1
+                response = await client.get(url, params=params)
+                stats["timeout_retry"]["response_status"] = response.status_code
+                return response
+
         # Cover the full Moscow day, including its previous-UTC-date evening.
         offset = 0
         for _ in range(max(1, max_requests - 4)):
             if stats["requests"] >= max_requests:
                 break
             try:
-                stats["requests"] += 1
-                resp = await client.get(
+                resp = await request_page(
                     "https://sports.bzzoiro.com/api/v2/events/",
-                    params={"date_from": date_from, "date_to": date_to, "limit": 200, "offset": offset},
+                    {"date_from": date_from, "date_to": date_to, "limit": 200, "offset": offset},
                 )
                 stats["endpoints"]["events_v2_status"] = resp.status_code
                 if resp.status_code != 200:
@@ -439,10 +460,9 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
             if stats["requests"] >= max_requests:
                 break
             try:
-                stats["requests"] += 1
-                resp = await client.get(
+                resp = await request_page(
                     "https://sports.bzzoiro.com/api/v2/predictions/",
-                    params={"date_from": start_utc, "date_to": end_utc, "status": "upcoming", "limit": 200, "offset": offset},
+                    {"date_from": start_utc, "date_to": end_utc, "status": "upcoming", "limit": 200, "offset": offset},
                 )
                 stats["endpoints"][f"predictions_v2_page_{page}_status"] = resp.status_code
                 if resp.status_code != 200:
