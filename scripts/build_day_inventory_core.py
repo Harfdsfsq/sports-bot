@@ -293,7 +293,22 @@ def bzzoiro_name(row: dict[str, Any], *paths: str) -> str:
     return ""
 
 
-def bzzoiro_row_to_match(row: dict[str, Any], settings: Settings) -> Match | None:
+def _bzzoiro_witness_id(event: dict[str, Any], *paths: str) -> str | None:
+    """Return one unambiguous positive provider ID, never infer from a name."""
+    ids = set()
+    for path in paths:
+        value = nested(event, path)
+        if type(value) not in (str, int):
+            continue
+        value = str(value).strip()
+        if value.isascii() and value.isdecimal() and int(value) > 0:
+            ids.add(value)
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
+def bzzoiro_row_to_match(
+    row: dict[str, Any], settings: Settings, *, observed_at: datetime | None = None
+) -> Match | None:
     is_prediction = isinstance(row.get("event"), dict)
     event = row["event"] if is_prediction else row
     home = bzzoiro_name(
@@ -305,7 +320,8 @@ def bzzoiro_row_to_match(row: dict[str, Any], settings: Settings) -> Match | Non
         "awayTeam.name", "away_name", "away_team", "away", "away_team_obj.short_name",
     )
     league = bzzoiro_name(event, "league_name", "league.name", "competition.name", "competition", "league") or "Unknown"
-    start = to_utc(nested(event, "event_date", "start_time", "commence_time", "date", "kickoff"))
+    raw_start = nested(event, "event_date", "start_time", "commence_time", "date", "kickoff")
+    start = to_utc(raw_start)
     sid = event_id(event, "id", "event_id")
     # A prediction ID cannot identify the fixture. Do not synthesize one.
     if start is None or not sid or not home or not away:
@@ -320,6 +336,34 @@ def bzzoiro_row_to_match(row: dict[str, Any], settings: Settings) -> Match | Non
         "bzzoiro_has_prediction": is_prediction,
         "bzzoiro_has_context_hint": True,
     }
+    # Retain only fixture identity from actual pre-kickoff response bytes.
+    # This is discovery provenance, not context or automatic alias evidence.
+    aware_start = type(raw_start) in (int, float)
+    if isinstance(raw_start, str):
+        try:
+            aware_start = datetime.fromisoformat(raw_start.replace("Z", "+00:00")).tzinfo is not None
+        except ValueError:
+            aware_start = False
+    if (
+        observed_at is not None and observed_at.tzinfo is not None and observed_at < start
+        and aware_start and sid.isascii() and sid.isdecimal() and int(sid) > 0
+    ):
+        status = event.get("status")
+        metadata["bzzoiro_fixture_witness"] = {
+            "event_id": sid,
+            "source_endpoint": "predictions_v2" if is_prediction else "events_v2",
+            "observed_at_utc": observed_at.astimezone(UTC).isoformat(),
+            "kickoff_utc": start.isoformat(),
+            "raw_kickoff": raw_start,
+            "home": home,
+            "away": away,
+            "league": league if league != "Unknown" else None,
+            "provider_status": status if isinstance(status, str) else None,
+            "home_team_id": _bzzoiro_witness_id(event, "home_team", "home_team.id", "home_team_id", "home_team_obj.id", "homeTeam.id"),
+            "away_team_id": _bzzoiro_witness_id(event, "away_team", "away_team.id", "away_team_id", "away_team_obj.id", "awayTeam.id"),
+            "league_id": _bzzoiro_witness_id(event, "league", "league.id", "league_id", "competition.id"),
+            "basis": "fixture_discovery_only",
+        }
     if any(key in row for key in ("prob_over_25", "expected_home_goals", "expected_away_goals", "prob_btts_yes")):
         metadata["bzzoiro_context_fields"] = True
     return make_match(
@@ -352,7 +396,7 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
     date_from = (target - timedelta(days=env_int("DAY_INVENTORY_BZZOIRO_WINDOW_DAYS", 1))).isoformat()
     date_to = target.isoformat()
     max_requests = env_int("DAY_INVENTORY_BZZOIRO_MAX_REQUESTS", 8)
-    rows: list[dict[str, Any]] = []
+    rows: list[tuple[dict[str, Any], datetime]] = []
     async with BudgetedAsyncClient(
         timeout=float(os.getenv("BZZOIRO_TIMEOUT_SECONDS") or 20.0), headers=headers
     ) as client:
@@ -373,7 +417,8 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                     break
                 payload = resp.json()
                 batch = iter_dicts(payload)
-                rows.extend(batch)
+                observed = datetime.now(UTC)
+                rows.extend((row, observed) for row in batch)
                 stats["endpoints"]["events_v2_rows"] = stats["endpoints"].get("events_v2_rows", 0) + len(batch)
                 if not batch or not isinstance(payload, dict) or not payload.get("next"):
                     break
@@ -411,7 +456,8 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                 stats["endpoints"]["predictions_v2_invalid_event_rows"] = (
                     stats["endpoints"].get("predictions_v2_invalid_event_rows", 0) + len(batch) - len(valid)
                 )
-                rows.extend(valid)
+                observed = datetime.now(UTC)
+                rows.extend((row, observed) for row in valid)
                 if not isinstance(payload, dict) or not payload.get("next"):
                     break
                 offset += len(batch)
@@ -421,8 +467,8 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                 break
     stats["events_fetched"] = len(rows)
     matches: list[Match] = []
-    for row in rows:
-        match = bzzoiro_row_to_match(row, settings)
+    for row, observed in rows:
+        match = bzzoiro_row_to_match(row, settings, observed_at=observed)
         if match is not None and local_date_for(settings, match.commence_time) == local_date:
             matches.append(match)
     stats["matches_built"] = len(matches)
