@@ -7,7 +7,7 @@ import json
 import math
 from collections import Counter
 from copy import deepcopy
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.services.daily_match_registry import parse_time, read_json
@@ -94,7 +94,9 @@ def reliability_diagnostics(rows, model):
     }
 
 
-def evaluate(history, now, *, rules=None, code_hash=None, clv=None):
+def evaluate(history, now, *, rules=None, code_hash=None, clv=None, reporting_since: datetime | None = None):
+    if reporting_since is not None and (reporting_since.utcoffset() is None or reporting_since > now):
+        raise ValueError("reporting_since must be timezone-aware and not later than evaluation time")
     rules = rules or policy()
     code_hash = code_hash or fingerprint(rules)
     state = history.data.get("prospective_validation")
@@ -116,7 +118,7 @@ def evaluate(history, now, *, rules=None, code_hash=None, clv=None):
             "reasons": ["code_or_policy_changed"],
             "frozen_code_hash": state["code_hash"],
         }
-    rows = []
+    rows: list[dict] = []
     invalid = 0
     unversioned = 0
     for row in sorted(history.data.get("priced_totals_trials", []), key=lambda r: r.get("created_at", "")):
@@ -233,7 +235,28 @@ def evaluate(history, now, *, rules=None, code_hash=None, clv=None):
     if overdue_fraction > rules["max_overdue_fraction"]:
         reasons.append("too_many_unresolved_results")
     native_ready = not reasons and model == "current_goals"
+    # This optional reporting subset is constructed AFTER the original frozen
+    # admission and deduplication. Never re-admit a newer alias just because its
+    # older original prediction is outside the reporting period.
+    reporting = {}
+    if reporting_since is not None:
+        window = [
+            row for row in rows
+            if (created := parse_time(row.get("created_at"))) and created >= reporting_since
+        ]
+        window_summary = summarize(window)
+        reporting["reporting_window"] = {
+            "since_utc": reporting_since.astimezone(UTC).isoformat(),
+            "basis": "original_frozen_cohort_created_at",
+            "research_only": True,
+            "tracked": window_summary["tracked"],
+            "resolved": window_summary["settled"],
+            "pending": window_summary["pending"],
+            "metrics": window_summary["models"][model],
+            "calibration_diagnostics": reliability_diagnostics(window, model),
+        }
     return {
+        **reporting,
         **report,
         "status": "collecting" if reasons else "validated_for_review",
         "reasons": reasons,

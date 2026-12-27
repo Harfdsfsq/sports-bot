@@ -190,3 +190,29 @@ def test_forward_all_push_cohort_has_no_decided_hit_rate():
     assert metrics["wins"] == metrics["losses"] == 0
     assert metrics["hit_rate_pct"] is None
     assert metrics["paper_pnl"] == metrics["roi_pct"] == 0
+
+
+def test_reporting_window_never_readmits_alias_or_changes_frozen_result():
+    h, rules, clv = cohort()
+    first = h.data["priced_totals_trials"][0]
+    first["total"] = 0
+    start = datetime.fromisoformat(first["created_at"]) + timedelta(minutes=1)
+    newer = deepcopy(first)
+    newer.update(id="newer", created_at=start.isoformat(), total=3)
+    h.data["priced_totals_trials"].append(newer)
+    baseline = evaluate(h, NOW, rules=rules, code_hash="test", clv=clv)
+    frozen = deepcopy(h.data)
+    window = evaluate(h, NOW, rules=rules, code_hash="test", clv=clv, reporting_since=start)
+    subset = window.pop("reporting_window")
+    assert subset["basis"] == "original_frozen_cohort_created_at"
+    assert subset["research_only"] is True
+    assert subset["tracked"] == 22 and subset["metrics"]["bets"] == 22
+    assert subset["metrics"]["wins"] == 22
+    assert window == baseline and h.data == frozen
+
+
+@pytest.mark.parametrize("start", [NOW.replace(tzinfo=None), NOW + timedelta(seconds=1)])
+def test_reporting_window_requires_valid_aware_cutoff(start):
+    h, rules, clv = cohort()
+    with pytest.raises(ValueError, match="reporting_since"):
+        evaluate(h, NOW, rules=rules, code_hash="test", clv=clv, reporting_since=start)
