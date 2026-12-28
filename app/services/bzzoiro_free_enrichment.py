@@ -96,6 +96,8 @@ async def enrich(provider, matches, contexts, stats):
         "standings": 0,
         "rejected": 0,
         "errors": 0,
+        "endpoint_requests": {},
+        "endpoint_failures": {},
         "prediction_records": 0,
         "fixtures_matched": 0,
         "skip_reasons": {},
@@ -103,6 +105,24 @@ async def enrich(provider, matches, contexts, stats):
 
     def skip(reason):
         report["skip_reasons"][reason] = report["skip_reasons"].get(reason, 0) + 1
+
+    def endpoint_kind(path):
+        # Fixed endpoint labels: no URL, query parameters, identifiers, body
+        # or exception message are written to the diagnostic receipt.
+        parts = path.strip("/").split("/")
+        if parts == ["predictions"]:
+            return "predictions"
+        if len(parts) == 2 and parts[0] == "events":
+            return "event_detail"
+        if len(parts) == 3 and parts[0] == "events" and parts[2] in {"availability", "lineups", "h2h"}:
+            return parts[2]
+        if len(parts) == 3 and parts[0] == "leagues" and parts[2] == "standings":
+            return "standings"
+        return "other"
+
+    def failure(kind, reason):
+        failures = report["endpoint_failures"].setdefault(kind, {})
+        failures[reason] = failures.get(reason, 0) + 1
 
     provider_timeout = float(
         os.getenv("DAILY_PROVIDER_TIMEOUT_SECONDS_BZZOIRO", os.getenv("DAILY_PROVIDER_TIMEOUT_SECONDS", "300"))
@@ -133,6 +153,9 @@ async def enrich(provider, matches, contexts, stats):
                 skip("blocked" if blocked else "deadline" if remaining <= 0 else "request_budget")
                 return None, None
             report["requests"] += 1
+            kind = endpoint_kind(path)
+            requests = report["endpoint_requests"]
+            requests[kind] = requests.get(kind, 0) + 1
             stats["requests"] += 1
             provider._requests_used += 1
             try:
@@ -145,6 +168,7 @@ async def enrich(provider, matches, contexts, stats):
                     report["blocked_status"] = response.status_code
                 if response.status_code != 200:
                     report["errors"] += 1
+                    failure(kind, f"http_{response.status_code}")
                     return None, None
                 payload = response.json()
                 stamp = datetime.now(UTC)
@@ -153,6 +177,7 @@ async def enrich(provider, matches, contexts, stats):
             except (TimeoutError, OSError, ValueError, httpx.HTTPError) as exc:
                 report["errors"] += 1
                 report["last_error_type"] = type(exc).__name__
+                failure(kind, type(exc).__name__)
                 return None, None
 
         predictions = []
