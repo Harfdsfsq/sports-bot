@@ -399,9 +399,11 @@ class DailyMatchRegistry:
                     "missing": [role for role, ready in [("offers", line), ("context", context)] if not ready],
                     "runtime_identity_quarantined": quarantined,
                     "line_gap_reasons": self.line_gap_reasons(entry, quarantined) if not line or quarantined else {},
+                    "context_gap_reasons": self.context_gap_reasons(entry, quarantined) if not context or quarantined else {},
                     "provider_ids": entry.get("provider_ids", {}),
                     "attempts": {
-                        name: {key: attempt.get(key) for key in ("at", "retry_after", "result", "diagnostic")}
+                        name: {key: attempt.get(key) for key in ("at", "retry_after", "result", "diagnostic",
+                                                                "context_rejection_reasons")}
                         for name, attempt in entry.get("attempts", {}).items()
                     },
                     "unattempted_roles": [
@@ -453,6 +455,46 @@ class DailyMatchRegistry:
             reason
             for gap in gaps
             for reason in {r for values in gap["line_gap_reasons"].values() for r in values}
+        ))
+
+    def context_gap_reasons(self, entry, quarantined):
+        """Diagnose missing sporting context from existing receipts only."""
+        if quarantined:
+            return {"fixture": ["fixture_identity_conflict"]}
+        attempts, evidence = entry.get("attempts", {}), entry.get("evidence", {})
+        keys = {key for key in attempts.keys() | evidence.keys()
+                if key.endswith(":context") and key != "weather:context"}
+        reasons = {}
+        for key in sorted(keys):
+            provider = key.split(":", 1)[0]
+            attempt, receipt = attempts.get(key) or {}, evidence.get(key) or {}
+            labels = []
+            if receipt:
+                stamp = parse_time(receipt.get("observed_at"))
+                if stamp is None or self.now - stamp < -timedelta(seconds=5):
+                    labels.append("context_observation_time_invalid")
+                elif self.now - stamp > timedelta(hours=6):
+                    labels.append("context_evidence_expired")
+                else:
+                    # The normal cache/admission path found no usable context.
+                    labels.append("context_evidence_unusable")
+            labels.extend(attempt.get("context_rejection_reasons") or [])
+            result = attempt.get("result")
+            if result in {"deferred", "rate_limited", "unavailable"}:
+                labels.append("context_" + result)
+            elif result == "empty" and not attempt.get("context_rejection_reasons"):
+                # Legacy empty receipts cannot distinguish absent data from
+                # rejected payloads, and must not assert a provider outage.
+                labels.append("context_no_admitted_result")
+            reasons[provider] = list(dict.fromkeys(labels)) or ["context_no_usable_receipt"]
+        return reasons or {"fixture": ["context_not_attempted"]}
+
+    @staticmethod
+    def context_gap_counts(gaps):
+        return dict(Counter(
+            reason
+            for gap in gaps
+            for reason in {r for values in gap["context_gap_reasons"].values() for r in values}
         ))
 
     def runtime_conflicts(self):
@@ -747,6 +789,7 @@ class DailyMatchRegistry:
             refreshing = role == "offers" and match.match_key in refresh_keys
             previous = entry["evidence"].get(receipt_key) if refreshing else None
             rejected = False
+            context_rejection_reasons = []
             if role == "context" and provider != "weather" and value:
                 observed = value.details.get("daily_source_observed_at") or fetched.isoformat()
                 reasons = admit_context(provider, match, value, observed, fetched)
@@ -754,6 +797,7 @@ class DailyMatchRegistry:
                     value = None
                     counts["rejected"] += 1
                     rejected = True
+                    context_rejection_reasons = reasons
                     identity_invalid = any(reason != "context_source_stale" for reason in reasons)
                     # Keep the old receipt for the collected coverage audit
                     # when the update failed freshness checks alone.
@@ -822,6 +866,7 @@ class DailyMatchRegistry:
                 "at": fetched.isoformat(),
                 "retry_after": (fetched + timedelta(minutes=delay)).isoformat(),
                 "result": result,
+                **({"context_rejection_reasons": context_rejection_reasons} if context_rejection_reasons else {}),
                 **({"history_identity_revision": SSTATS_HISTORY_IDENTITY_REVISION}
                    if provider == "sstats" and role == "context" else {}),
                 **({"quote_identity_revision": ODDS_QUOTE_IDENTITY_REVISION}
