@@ -191,3 +191,42 @@ def test_discovery_accounts_for_every_received_dict_row_by_endpoint(monkeypatch,
             counts["invalid_event_rows"] + sum(counts["parser_rejections"].values())
             + counts["other_local_date"] + counts["target_date_rows"]
         )
+
+
+def test_shared_inventory_filters_are_in_disjoint_row_accounting(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("BZZOIRO_API_KEY", "test")
+    monkeypatch.setenv("API_BUDGET_STATE_PATH", str(tmp_path / "budget.json"))
+    monkeypatch.setenv("DAY_INVENTORY_ALLOW_LOW_TIER", "false")
+    monkeypatch.setenv("PUBLICATION_PROFILE", "daily_quality")
+    kickoff = datetime.now(UTC) + timedelta(hours=2)
+    local_date = kickoff.astimezone(ZoneInfo("Europe/Moscow")).date().isoformat()
+    raw = {**fixture(kickoff), "league": {"id": 7, "name": "Premier League"}}
+    # The documented events list may carry a numeric league ID but no name.
+    unlabeled = {**raw, "league": None, "league_id": 7}
+    events = [
+        raw, unlabeled, {**raw, "league": None},
+        {**raw, "league": {"name": "Esoccer"}},
+        {**raw, "home_team": {"id": 10, "name": "Home City U19"}},
+        {**unlabeled, "status": "cancelled"},  # earlier status gate wins
+    ]
+    calls = []
+
+    async def get(self, url, **kwargs):
+        calls.append(url)
+        rows = events if url.endswith("/events/") else []
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"results": rows, "next": None})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    matches, stats = asyncio.run(fetch_bzzoiro(SimpleNamespace(app_timezone="Europe/Moscow"), local_date))
+    assert len(calls) == stats["requests"] == 2
+    assert [m.source_event_id for m in matches] == ["42"]
+    a = stats["fixture_row_accounting"]["events_v2"]
+    assert a == {
+        "received_rows": 6, "invalid_event_rows": 0, "other_local_date": 0, "target_date_rows": 1,
+        "parser_rejections": {"unknown_league_with_provider_id": 1, "unknown_league": 1,
+                              "simulated_or_esports": 1, "low_quality_inventory": 1, "excluded_status": 1},
+    }
+    assert a["received_rows"] == sum(a["parser_rejections"].values()) + a["target_date_rows"]

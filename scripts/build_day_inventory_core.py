@@ -205,17 +205,27 @@ def make_match(
     away_team: str,
     commence_time: datetime,
     metadata: dict[str, Any] | None = None,
+    rejection_counts: dict[str, int] | None = None,
 ) -> Match | None:
+    def reject(reason: str) -> None:
+        if rejection_counts is not None:
+            rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+
     home = clean_text(home_team)
     away = clean_text(away_team)
     league = clean_text(league_name) or "Unknown"
     if not home or not away or not commence_time:
+        reject("missing_normalized_fixture_fields")
         return None
-    if os.getenv("PUBLICATION_PROFILE") == "daily_quality" and (
-        "unknown" in league.casefold() or is_simulated_or_esports_event(home, away, league)
-    ):
-        return None
+    if os.getenv("PUBLICATION_PROFILE") == "daily_quality":
+        if "unknown" in league.casefold():
+            reject("unknown_league")
+            return None
+        if is_simulated_or_esports_event(home, away, league):
+            reject("simulated_or_esports")
+            return None
     if not env_bool("DAY_INVENTORY_ALLOW_LOW_TIER", False) and is_low_quality_inventory_match(league, home, away):
+        reject("low_quality_inventory")
         return None
     meta = dict(metadata or {})
     source_ids = dict(meta.get("provider_source_ids") or {})
@@ -377,7 +387,11 @@ def bzzoiro_row_to_match(
         }
     if any(key in row for key in ("prob_over_25", "expected_home_goals", "expected_away_goals", "prob_btts_yes")):
         metadata["bzzoiro_context_fields"] = True
-    return make_match(
+    # The shared constructor also rejects rows after the provider parser.
+    # Count these in the same disjoint receipt, without accepting any extra
+    # fixture or substituting a name for a numeric league ID.
+    construction_rejections: dict[str, int] = {}
+    match = make_match(
         source="bzzoiro",
         source_event_id=sid,
         league_name=league,
@@ -385,7 +399,16 @@ def bzzoiro_row_to_match(
         away_team=away,
         commence_time=start,
         metadata=metadata,
+        rejection_counts=construction_rejections,
     )
+    if rejection_counts is not None:
+        for reason, count in construction_rejections.items():
+            if reason == "unknown_league" and _bzzoiro_witness_id(
+                event, "league", "league.id", "league_id", "competition.id"
+            ) is not None:
+                reason = "unknown_league_with_provider_id"
+            rejection_counts[reason] = rejection_counts.get(reason, 0) + count
+    return match
 
 
 async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match], dict[str, Any]]:
