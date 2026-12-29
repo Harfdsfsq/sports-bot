@@ -307,7 +307,8 @@ def _bzzoiro_witness_id(event: dict[str, Any], *paths: str) -> str | None:
 
 
 def bzzoiro_row_to_match(
-    row: dict[str, Any], settings: Settings, *, observed_at: datetime | None = None
+    row: dict[str, Any], settings: Settings, *, observed_at: datetime | None = None,
+    rejection_counts: dict[str, int] | None = None,
 ) -> Match | None:
     is_prediction = isinstance(row.get("event"), dict)
     event = row["event"] if is_prediction else row
@@ -324,10 +325,20 @@ def bzzoiro_row_to_match(
     start = to_utc(raw_start)
     sid = event_id(event, "id", "event_id")
     # A prediction ID cannot identify the fixture. Do not synthesize one.
-    if start is None or not sid or not home or not away:
+    # Record one disjoint rejection reason in the original validation order.
+    rejection = (
+        "missing_or_invalid_kickoff" if start is None else
+        "missing_event_id" if not sid else
+        "missing_home_name" if not home else
+        "missing_away_name" if not away else
+        "excluded_status" if str(event.get("status") or "").casefold()
+        in {"cancelled", "postponed", "unresolved", "abandoned"} else None
+    )
+    if rejection is not None:
+        if rejection_counts is not None:
+            rejection_counts[rejection] = rejection_counts.get(rejection, 0) + 1
         return None
-    if str(event.get("status") or "").casefold() in {"cancelled", "postponed", "unresolved", "abandoned"}:
-        return None
+    assert start is not None
     metadata = {
         "bzzoiro_raw_source": "predictions_v2" if is_prediction else "events_v2",
         "provider_source_ids": {"bzzoiro": sid},
@@ -387,6 +398,15 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
         "matches_built": 0,
         "matches_for_target_date": 0,
         "endpoints": {},
+        # Counts of dictionary rows from the actual response pages, not
+        # distinct events. No raw fields or provider IDs leave this diagnostic.
+        "fixture_row_accounting": {
+            endpoint: {
+                "received_rows": 0, "invalid_event_rows": 0,
+                "parser_rejections": {}, "other_local_date": 0, "target_date_rows": 0,
+            }
+            for endpoint in ("events_v2", "predictions_v2")
+        },
     }
     if not stats["enabled"] or not stats["api_key_present"]:
         return [], stats
@@ -396,7 +416,7 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
     date_from = (target - timedelta(days=env_int("DAY_INVENTORY_BZZOIRO_WINDOW_DAYS", 1))).isoformat()
     date_to = target.isoformat()
     max_requests = env_int("DAY_INVENTORY_BZZOIRO_MAX_REQUESTS", 8)
-    rows: list[tuple[dict[str, Any], datetime]] = []
+    rows: list[tuple[dict[str, Any], datetime, str]] = []
     async with BudgetedAsyncClient(
         timeout=float(os.getenv("BZZOIRO_TIMEOUT_SECONDS") or 20.0), headers=headers
     ) as client:
@@ -439,7 +459,8 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                 payload = resp.json()
                 batch = iter_dicts(payload)
                 observed = datetime.now(UTC)
-                rows.extend((row, observed) for row in batch)
+                rows.extend((row, observed, "events_v2") for row in batch)
+                stats["fixture_row_accounting"]["events_v2"]["received_rows"] += len(batch)
                 stats["endpoints"]["events_v2_rows"] = stats["endpoints"].get("events_v2_rows", 0) + len(batch)
                 if not batch or not isinstance(payload, dict) or not payload.get("next"):
                     break
@@ -473,11 +494,14 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                 if not batch:
                     break
                 valid = [row for row in batch if isinstance(row.get("event"), dict)]
+                accounting = stats["fixture_row_accounting"]["predictions_v2"]
+                accounting["received_rows"] += len(batch)
+                accounting["invalid_event_rows"] += len(batch) - len(valid)
                 stats["endpoints"]["predictions_v2_invalid_event_rows"] = (
                     stats["endpoints"].get("predictions_v2_invalid_event_rows", 0) + len(batch) - len(valid)
                 )
                 observed = datetime.now(UTC)
-                rows.extend((row, observed) for row in valid)
+                rows.extend((row, observed, "predictions_v2") for row in valid)
                 if not isinstance(payload, dict) or not payload.get("next"):
                     break
                 offset += len(batch)
@@ -487,10 +511,18 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                 break
     stats["events_fetched"] = len(rows)
     matches: list[Match] = []
-    for row, observed in rows:
-        match = bzzoiro_row_to_match(row, settings, observed_at=observed)
-        if match is not None and local_date_for(settings, match.commence_time) == local_date:
-            matches.append(match)
+    for row, observed, endpoint in rows:
+        accounting = stats["fixture_row_accounting"][endpoint]
+        match = bzzoiro_row_to_match(
+            row, settings, observed_at=observed, rejection_counts=accounting["parser_rejections"]
+        )
+        if match is None:
+            continue
+        if local_date_for(settings, match.commence_time) != local_date:
+            accounting["other_local_date"] += 1
+            continue
+        accounting["target_date_rows"] += 1
+        matches.append(match)
     stats["matches_built"] = len(matches)
     stats["matches_for_target_date"] = len(matches)
     return matches, stats

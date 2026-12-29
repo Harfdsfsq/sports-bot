@@ -135,3 +135,59 @@ def test_discovery_timeout_retry_is_bounded_and_preserves_exact_page(
         assert witness["event_id"] == "42"
         assert before <= datetime.fromisoformat(witness["observed_at_utc"]) < kickoff
         assert stats["timeout_retry"]["response_status"] == 200
+
+
+def test_discovery_accounts_for_every_received_dict_row_by_endpoint(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("BZZOIRO_API_KEY", "test")
+    monkeypatch.setenv("API_BUDGET_STATE_PATH", str(tmp_path / "budget.json"))
+    monkeypatch.setenv("DAY_INVENTORY_ALLOW_LOW_TIER", "true")
+    monkeypatch.setenv("PUBLICATION_PROFILE", "daily_quality")
+    kickoff = datetime.now(UTC) + timedelta(hours=2)
+    local_date = kickoff.astimezone(ZoneInfo("Europe/Moscow")).date().isoformat()
+    raw = fixture(kickoff)
+    events = [
+        raw, {**raw, "event_date": None}, {**raw, "id": None},
+        {**raw, "home_team": 10}, {**raw, "away_team_obj": None},
+        {**raw, "status": "postponed"}, fixture(kickoff - timedelta(days=1)),
+    ]
+    predictions = [
+        {"id": 99, "event": raw}, {"id": 100, "event": 42},
+        {"id": 101, "event": {**raw, "id": None, "event_date": None}},
+    ]
+    calls = []
+
+    async def get(self, url, **kwargs):
+        calls.append(url)
+        rows = events if url.endswith("/events/") else predictions
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"results": rows, "next": None})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    matches, stats = asyncio.run(fetch_bzzoiro(SimpleNamespace(app_timezone="Europe/Moscow"), local_date))
+    assert len(calls) == stats["requests"] == 2
+    assert len(matches) == stats["matches_for_target_date"] == 2
+    assert [m.source_event_id for m in matches] == ["42", "42"]  # row counts, not unique fixtures
+    assert stats["events_fetched"] == 9  # legacy counter excludes invalid wrappers
+    accounting = stats["fixture_row_accounting"]
+    assert accounting == {
+        "events_v2": {
+            "received_rows": 7, "invalid_event_rows": 0,
+            "parser_rejections": {
+                "missing_or_invalid_kickoff": 1, "missing_event_id": 1, "missing_home_name": 1,
+                "missing_away_name": 1, "excluded_status": 1,
+            },
+            "other_local_date": 1, "target_date_rows": 1,
+        },
+        "predictions_v2": {
+            "received_rows": 3, "invalid_event_rows": 1,
+            "parser_rejections": {"missing_or_invalid_kickoff": 1},
+            "other_local_date": 0, "target_date_rows": 1,
+        },
+    }
+    for counts in accounting.values():
+        assert counts["received_rows"] == (
+            counts["invalid_event_rows"] + sum(counts["parser_rejections"].values())
+            + counts["other_local_date"] + counts["target_date_rows"]
+        )
