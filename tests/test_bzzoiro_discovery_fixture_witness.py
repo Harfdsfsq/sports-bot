@@ -230,3 +230,91 @@ def test_shared_inventory_filters_are_in_disjoint_row_accounting(monkeypatch, tm
                               "simulated_or_esports": 1, "low_quality_inventory": 1, "excluded_status": 1},
     }
     assert a["received_rows"] == sum(a["parser_rejections"].values()) + a["target_date_rows"]
+
+
+def test_same_pass_league_label_recovery_is_exact_and_does_not_bypass_filters(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("BZZOIRO_API_KEY", "test")
+    monkeypatch.setenv("API_BUDGET_STATE_PATH", str(tmp_path / "budget.json"))
+    monkeypatch.setenv("DAY_INVENTORY_ALLOW_LOW_TIER", "false")
+    monkeypatch.setenv("PUBLICATION_PROFILE", "daily_quality")
+    kickoff = datetime.now(UTC) + timedelta(hours=2)
+    local_date = kickoff.astimezone(ZoneInfo("Europe/Moscow")).date().isoformat()
+    raw = {**fixture(kickoff), "league": {"id": 7, "name": "Premier League"}}
+    unlabeled = {**raw, "league": None, "league_id": 7}
+    events = [
+        {**unlabeled, "id": 50},  # recover exact ID
+        {**unlabeled, "id": 51, "league_id": 8},  # no binding
+        {**unlabeled, "id": 53, "status": "cancelled"},
+        {**unlabeled, "id": 54, "home_team": {"id": 10, "name": "Home City U19"}},
+        {**unlabeled, "id": 55, "event_date": (kickoff + timedelta(days=1)).isoformat()},
+        {**unlabeled, "id": 56, "event_date": kickoff.replace(tzinfo=None).isoformat()},
+        {**unlabeled, "id": 57, "league_id": 10, "league": 11},
+        {**raw, "id": 58},
+    ]
+    predictions = [{"id": 99, "event": raw}]
+    calls = []
+
+    async def get(self, url, **kwargs):
+        calls.append(url)
+        rows = events if url.endswith("/events/") else predictions
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"results": rows, "next": None})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    before = deepcopy(events)
+    matches, stats = asyncio.run(fetch_bzzoiro(SimpleNamespace(app_timezone="Europe/Moscow"), local_date))
+    assert events == before
+    assert len(calls) == stats["requests"] == 2
+    assert [m.source_event_id for m in matches] == ["50", "58", "42"]
+    recovered = matches[0]
+    assert recovered.league_name == "Premier League"
+    assert recovered.metadata["bzzoiro_fixture_witness"]["league"] is None
+    binding = recovered.metadata["bzzoiro_league_label_binding"]
+    assert binding["league_id"] == "7" and binding["league"] == "Premier League"
+    assert binding["source_event_id"] == "42" and binding["source_endpoint"] == "predictions_v2"
+    assert datetime.fromisoformat(binding["observed_at_utc"]) < kickoff
+    assert "bzzoiro_league_label_binding" not in matches[1].metadata
+    assert not recovered.metadata["bzzoiro_has_prediction"]
+    assert stats["same_pass_league_label_recovery"] == {"unambiguous_league_ids": 1, "target_date_rows_recovered": 1}
+    accounting = stats["fixture_row_accounting"]["events_v2"]
+    assert accounting["received_rows"] == sum(accounting["parser_rejections"].values()) + accounting["target_date_rows"]
+    assert accounting["parser_rejections"]["low_quality_inventory"] == 1
+    assert accounting["parser_rejections"]["excluded_status"] == 1
+
+
+@pytest.mark.parametrize("conflict", ["different_label", "multiple_ids", "multiple_labels", "late_prediction", "wrong_date"])
+def test_same_pass_binding_fails_closed(monkeypatch, tmp_path, conflict):
+    monkeypatch.chdir(tmp_path)
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("BZZOIRO_API_KEY", "test")
+    monkeypatch.setenv("API_BUDGET_STATE_PATH", str(tmp_path / "budget.json"))
+    monkeypatch.setenv("DAY_INVENTORY_ALLOW_LOW_TIER", "true")
+    monkeypatch.setenv("PUBLICATION_PROFILE", "daily_quality")
+    kickoff = datetime.now(UTC) + timedelta(hours=2)
+    local_date = kickoff.astimezone(ZoneInfo("Europe/Moscow")).date().isoformat()
+    raw = {**fixture(kickoff), "league": {"id": 7, "name": "Premier League"}}
+    events = [{**raw, "id": 50, "league": 7}]
+    predictions = [{"id": 99, "event": raw}]
+    if conflict == "different_label":
+        events.append({**raw, "id": 51, "league": {"id": 7, "name": "Other League"}, "status": "cancelled"})
+    elif conflict == "multiple_ids":
+        events.append({**raw, "id": 51, "league": 8, "league_id": 7})
+    elif conflict == "multiple_labels":
+        predictions[0]["event"] = {**raw, "league_name": "Other League"}
+    elif conflict == "late_prediction":
+        predictions[0]["event"] = {**raw, "event_date": (datetime.now(UTC) - timedelta(hours=1)).isoformat()}
+    elif conflict == "wrong_date":
+        predictions[0]["event"] = {**raw, "event_date": (kickoff + timedelta(days=1)).isoformat()}
+
+    async def get(self, url, **kwargs):
+        rows = events if url.endswith("/events/") else predictions
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"results": rows, "next": None})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    matches, stats = asyncio.run(fetch_bzzoiro(SimpleNamespace(app_timezone="Europe/Moscow"), local_date))
+    assert all(m.source_event_id != "50" for m in matches)
+    assert stats["same_pass_league_label_recovery"] == {"unambiguous_league_ids": 0, "target_date_rows_recovered": 0}
+    assert stats["fixture_row_accounting"]["events_v2"]["parser_rejections"]["unknown_league_with_provider_id"] >= 1

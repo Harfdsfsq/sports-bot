@@ -303,8 +303,11 @@ def bzzoiro_name(row: dict[str, Any], *paths: str) -> str:
     return ""
 
 
-def _bzzoiro_witness_id(event: dict[str, Any], *paths: str) -> str | None:
-    """Return one unambiguous positive provider ID, never infer from a name."""
+_BZZOIRO_LEAGUE_ID_PATHS = ("league", "league.id", "league_id", "competition.id")
+_BZZOIRO_LEAGUE_NAME_PATHS = ("league_name", "league.name", "competition.name", "competition", "league")
+
+
+def _bzzoiro_positive_ids(event: dict[str, Any], *paths: str) -> set[str]:
     ids = set()
     for path in paths:
         value = nested(event, path)
@@ -313,12 +316,34 @@ def _bzzoiro_witness_id(event: dict[str, Any], *paths: str) -> str | None:
         value = str(value).strip()
         if value.isascii() and value.isdecimal() and int(value) > 0:
             ids.add(value)
+    return ids
+
+
+def _bzzoiro_witness_id(event: dict[str, Any], *paths: str) -> str | None:
+    """Return one unambiguous positive provider ID, never infer from a name."""
+    ids = _bzzoiro_positive_ids(event, *paths)
     return next(iter(ids)) if len(ids) == 1 else None
+
+
+def _bzzoiro_explicit_league_labels(event: dict[str, Any]) -> set[str]:
+    return {name for path in _BZZOIRO_LEAGUE_NAME_PATHS if (name := bzzoiro_name(event, path))}
+
+
+def _bzzoiro_aware_kickoff(raw_start: Any) -> bool:
+    if type(raw_start) in (int, float):
+        return True
+    if isinstance(raw_start, str):
+        try:
+            return datetime.fromisoformat(raw_start.replace("Z", "+00:00")).tzinfo is not None
+        except ValueError:
+            pass
+    return False
 
 
 def bzzoiro_row_to_match(
     row: dict[str, Any], settings: Settings, *, observed_at: datetime | None = None,
     rejection_counts: dict[str, int] | None = None,
+    league_binding: dict[str, str] | None = None,
 ) -> Match | None:
     is_prediction = isinstance(row.get("event"), dict)
     event = row["event"] if is_prediction else row
@@ -330,7 +355,8 @@ def bzzoiro_row_to_match(
         event, "away_team_name", "away_team.name", "away_team_obj.name",
         "awayTeam.name", "away_name", "away_team", "away", "away_team_obj.short_name",
     )
-    league = bzzoiro_name(event, "league_name", "league.name", "competition.name", "competition", "league") or "Unknown"
+    league = bzzoiro_name(event, *_BZZOIRO_LEAGUE_NAME_PATHS) or "Unknown"
+    raw_league = league
     raw_start = nested(event, "event_date", "start_time", "commence_time", "date", "kickoff")
     start = to_utc(raw_start)
     sid = event_id(event, "id", "event_id")
@@ -359,12 +385,20 @@ def bzzoiro_row_to_match(
     }
     # Retain only fixture identity from actual pre-kickoff response bytes.
     # This is discovery provenance, not context or automatic alias evidence.
-    aware_start = type(raw_start) in (int, float)
-    if isinstance(raw_start, str):
-        try:
-            aware_start = datetime.fromisoformat(raw_start.replace("Z", "+00:00")).tzinfo is not None
-        except ValueError:
-            aware_start = False
+    aware_start = _bzzoiro_aware_kickoff(raw_start)
+    # Recovery is only for genuinely absent names on events, not explicit
+    # conflicting/unknown labels. The binding is from a named prediction
+    # fixture in this exact response pass; both observations precede kickoff.
+    if (
+        league_binding is not None and not is_prediction
+        and not _bzzoiro_explicit_league_labels(event)
+        and _bzzoiro_witness_id(event, *_BZZOIRO_LEAGUE_ID_PATHS) == league_binding["league_id"]
+        and aware_start and observed_at is not None and observed_at.tzinfo is not None
+        and observed_at < start and datetime.fromisoformat(league_binding["observed_at_utc"]) < start
+        and sid.isascii() and sid.isdecimal() and int(sid) > 0
+    ):
+        league = league_binding["league"]
+        metadata["bzzoiro_league_label_binding"] = dict(league_binding)
     if (
         observed_at is not None and observed_at.tzinfo is not None and observed_at < start
         and aware_start and sid.isascii() and sid.isdecimal() and int(sid) > 0
@@ -378,7 +412,7 @@ def bzzoiro_row_to_match(
             "raw_kickoff": raw_start,
             "home": home,
             "away": away,
-            "league": league if league != "Unknown" else None,
+            "league": raw_league if raw_league != "Unknown" else None,
             "provider_status": status if isinstance(status, str) else None,
             "home_team_id": _bzzoiro_witness_id(event, "home_team", "home_team.id", "home_team_id", "home_team_obj.id", "homeTeam.id"),
             "away_team_id": _bzzoiro_witness_id(event, "away_team", "away_team.id", "away_team_id", "away_team_obj.id", "awayTeam.id"),
@@ -388,8 +422,8 @@ def bzzoiro_row_to_match(
     if any(key in row for key in ("prob_over_25", "expected_home_goals", "expected_away_goals", "prob_btts_yes")):
         metadata["bzzoiro_context_fields"] = True
     # The shared constructor also rejects rows after the provider parser.
-    # Count these in the same disjoint receipt, without accepting any extra
-    # fixture or substituting a name for a numeric league ID.
+    # Count these in the same disjoint receipt; recovered labels still pass
+    # every ordinary constructor guard.
     construction_rejections: dict[str, int] = {}
     match = make_match(
         source="bzzoiro",
@@ -409,6 +443,52 @@ def bzzoiro_row_to_match(
                 reason = "unknown_league_with_provider_id"
             rejection_counts[reason] = rejection_counts.get(reason, 0) + count
     return match
+
+
+def _bzzoiro_same_pass_league_bindings(
+    rows: list[tuple[dict[str, Any], datetime, str]], settings: Settings, local_date: str,
+) -> dict[str, dict[str, str]]:
+    """Only explicit, unambiguous labels from accepted pre-kickoff predictions.
+
+    Every explicit label in this pass can veto a conflicting binding, including
+    rows rejected by ordinary inventory filters. No persisted mappings, team
+    name inference, additional API calls, or cross-provider identities.
+    """
+    labels: dict[str, set[str]] = {}
+    ambiguous: set[str] = set()
+    bindings: dict[str, dict[str, str]] = {}
+    for row, observed, endpoint in rows:
+        event = row["event"] if endpoint == "predictions_v2" else row
+        ids = _bzzoiro_positive_ids(event, *_BZZOIRO_LEAGUE_ID_PATHS)
+        names = _bzzoiro_explicit_league_labels(event)
+        if len(ids) > 1:
+            ambiguous.update(ids)
+        for league_id in ids:
+            labels.setdefault(league_id, set()).update(names)
+        if endpoint != "predictions_v2" or len(ids) != 1 or len(names) != 1:
+            continue
+        match = bzzoiro_row_to_match(row, settings, observed_at=observed)
+        if match is None or local_date_for(settings, match.commence_time) != local_date:
+            continue
+        witness = match.metadata.get("bzzoiro_fixture_witness")
+        if not witness or not witness.get("league") or not witness.get("league_id"):
+            continue
+        league_id = witness["league_id"]
+        binding = {
+            "league_id": league_id,
+            "league": witness["league"],
+            "source_endpoint": "predictions_v2",
+            "source_event_id": witness["event_id"],
+            "observed_at_utc": witness["observed_at_utc"],
+            "basis": "same_pass_explicit_provider_league_id",
+        }
+        old = bindings.get(league_id)
+        if old is None or binding["observed_at_utc"] < old["observed_at_utc"]:
+            bindings[league_id] = binding
+    return {
+        key: value for key, value in bindings.items()
+        if key not in ambiguous and labels[key] == {value["league"]}
+    }
 
 
 async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match], dict[str, Any]]:
@@ -534,10 +614,20 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
                 break
     stats["events_fetched"] = len(rows)
     matches: list[Match] = []
+    bindings = _bzzoiro_same_pass_league_bindings(rows, settings, local_date)
+    recovery = {"unambiguous_league_ids": len(bindings), "target_date_rows_recovered": 0}
+    stats["same_pass_league_label_recovery"] = recovery
     for row, observed, endpoint in rows:
         accounting = stats["fixture_row_accounting"][endpoint]
+        binding = None
+        if endpoint == "events_v2":
+            raw_start = nested(row, "event_date", "start_time", "commence_time", "date", "kickoff")
+            league_id = _bzzoiro_witness_id(row, *_BZZOIRO_LEAGUE_ID_PATHS)
+            if league_id is not None and local_date_for(settings, to_utc(raw_start)) == local_date:
+                binding = bindings.get(league_id)
         match = bzzoiro_row_to_match(
-            row, settings, observed_at=observed, rejection_counts=accounting["parser_rejections"]
+            row, settings, observed_at=observed, rejection_counts=accounting["parser_rejections"],
+            league_binding=binding,
         )
         if match is None:
             continue
@@ -545,6 +635,8 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
             accounting["other_local_date"] += 1
             continue
         accounting["target_date_rows"] += 1
+        if "bzzoiro_league_label_binding" in match.metadata:
+            recovery["target_date_rows_recovered"] += 1
         matches.append(match)
     stats["matches_built"] = len(matches)
     stats["matches_for_target_date"] = len(matches)
