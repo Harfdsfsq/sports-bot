@@ -1,0 +1,100 @@
+import hashlib
+import json
+import zipfile
+
+import pytest
+
+from scripts.review_feature_coverage_archive import review_archive
+
+
+def archive(tmp_path, observations, serving=None, lines=None, dry_run=True):
+    path = tmp_path / "run.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        for name, value in {
+            "run-summary": {"dry_run": dry_run, "daily_quality": {"coverage": {"inventory": 300}}},
+            "context-observations": observations,
+            "match-serving": serving or [],
+            "line-snapshots": lines or [],
+        }.items():
+            z.writestr(f".data/exports/latest-{name}.json", json.dumps(value))
+    return path
+
+
+def test_feature_counts_do_not_infer_verified_xg_or_absence(tmp_path):
+    common = {"match_key": "one", "metrics": {"expected_home": 0.8, "expected_away": 0.0}}
+    observations = [
+        dict(common, provider="sstats", kind="xg_form"),
+        dict(common, provider="bzzoiro", details={"projection_basis": "provider_model"}),
+        {"provider": "espn", "match_key": "one", "metrics": {
+            "home_injuries": 0, "away_injuries": 0, "expected_home": True, "expected_away": 0.4,
+        }},
+        {"provider": "espn", "match_key": "two", "metrics": {
+            "home_injuries": False, "away_injuries": 0,
+        }},
+        {"provider": "other", "match_key": "two", "metrics": {
+            "expected_home": 1.0, "expected_away": 0.0, "shot_xg_verified": True,
+            "home_injuries": 1, "away_injuries": 0,
+        }, "details": {"shot_xg_verified": True}},
+        None,
+    ]
+    p = archive(tmp_path, observations, [
+        {"has_injuries": False}, {"has_injuries": True}, {"has_injuries": 0},
+    ], [{"provider": "odds_api_io", "family": "totals", "match_key": "one"}] * 2)
+    digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    r = review_archive(str(p))
+    assert hashlib.sha256(p.read_bytes()).hexdigest() == digest
+    c = r["context"]
+    assert c["export_rows"] == 6 and c["invalid_rows"] == 1
+    assert c["distinct_export_match_keys"] == 2 and c["multi_provider_match_keys"] == 2
+    assert c["providers"]["sstats"]["expected_goal_pair_sstats_form_estimate"] == 1
+    assert c["providers"]["bzzoiro"]["expected_goal_pair_provider_projection"] == 1
+    assert c["providers"]["espn"]["injury_count_pair_numeric_zero"] == 1
+    assert c["providers"]["espn"]["injury_count_pair_missing_or_invalid"] == 1
+    assert c["providers"]["espn"]["expected_goal_pair_missing_or_invalid"] == 2
+    assert c["providers"]["other"]["expected_goal_pair_explicit_shot_xg_flag"] == 1
+    assert c["providers"]["other"]["injury_count_pair_numeric_nonzero"] == 1
+    assert r["serving"]["flags"]["has_injuries"] == {
+        "explicit_false": 1, "explicit_true": 1, "unknown": 1,
+    }
+    assert r["line_snapshots"]["export_rows"] == 2
+    assert r["line_snapshots"]["distinct_export_match_keys"] == 1
+    assert r["reported_registry_coverage"]["inventory"] == 300
+
+
+def test_history_timestamp_provenance_disjoint(tmp_path):
+    old = "2026-12-01T10:00:00Z"
+    mid = "2026-12-02T10:00:00Z"
+    now = "2026-12-03T10:00:00Z"
+    future = "2026-12-04T10:00:00Z"
+    p = archive(tmp_path, [{
+        "provider": "sstats", "observed_at": now, "payload": {
+            "home_recent": [
+                {"start": old, "history_observed_at": mid},
+                {"start": old},
+                {"start": old, "history_observed_at": future},
+                {"start": future, "history_observed_at": mid},
+            ],
+            "away_recent": [{"start": "2026-12-01T10:00:00", "history_observed_at": mid}],
+        },
+    }])
+    c = review_archive(str(p))["context"]
+    assert c["providers"]["sstats"]["history_both_1_to_4_rows"] == 1
+    assert c["sstats_history_rows"] == {
+        "history_rows": 5,
+        "start_before_context_observation": 3,
+        "start_not_proven_before_observation": 2,
+        "history_observed_after_start_by_context_time": 1,
+        "history_observed_at_missing_or_invalid": 1,
+        "history_observed_at_order_unproven": 3,
+    }
+
+
+@pytest.mark.parametrize("value", [False, None, 1, "true"])
+def test_non_dry_run_fails_closed(tmp_path, value):
+    with pytest.raises(ValueError, match="dry-run"):
+        review_archive(str(archive(tmp_path, [], dry_run=value)))
+
+
+def test_wrong_export_shape_fails_closed(tmp_path):
+    with pytest.raises(ValueError, match="list exports"):
+        review_archive(str(archive(tmp_path, {"not": "an observation list"})))
