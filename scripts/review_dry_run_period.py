@@ -57,6 +57,23 @@ def shadow_window(rows, since, as_of, timezone):
         pnl = round(sum(row["settlement"]["pnl"] for row in settled), 8)
         stake = sum(row["stake_amount"] for row in settled)
         decisions = counts["won"] + counts["lost"]
+
+        def prices(items):
+            return [
+                row["odds"] for row in items
+                if type(row.get("odds")) in (int, float)
+                and math.isfinite(row["odds"]) and row["odds"] > 1
+            ]
+
+        all_prices, settled_prices = prices(entries), prices(settled)
+        key_counts = Counter(row["match_key"] for row in entries if row.get("match_key"))
+        single = [row for row in entries if key_counts.get(row.get("match_key")) == 1]
+        multi = [row for row in entries if key_counts.get(row.get("match_key"), 0) > 1]
+        unkeyed = [row for row in entries if not row.get("match_key")]
+
+        def group_pnl(items):
+            return round(sum(row["settlement"]["pnl"] for row in items if row.get("settlement")), 8)
+
         return {
             "tracked": len(entries),
             "match_keys": len({row.get("match_key") for row in entries if row.get("match_key")}),
@@ -66,6 +83,26 @@ def shadow_window(rows, since, as_of, timezone):
             "stake_units": stake,
             "roi_pct": 100 * pnl / stake if stake else None,
             "hit_rate_full_win_loss_pct": 100 * counts["won"] / decisions if decisions else None,
+            # Actual decimal odds, not fair/model prices. Missing or invalid
+            # prices do not change the original settlement cohort.
+            "actual_odds": {
+                "tracked_price_count": len(all_prices),
+                "mean_tracked": math.fsum(all_prices) / len(all_prices) if all_prices else None,
+                "settled_price_count": len(settled_prices),
+                "mean_settled": math.fsum(settled_prices) / len(settled_prices) if settled_prices else None,
+            },
+            # Descriptive, not an independent sample, alternative selection
+            # rule, or attribution of model performance.
+            "match_variant_concentration": {
+                "single_variant_match_keys": sum(count == 1 for count in key_counts.values()),
+                "multi_variant_match_keys": sum(count > 1 for count in key_counts.values()),
+                "single_variant_rows": len(single),
+                "multi_variant_rows": len(multi),
+                "rows_without_match_key": len(unkeyed),
+                "single_variant_paper_pnl": group_pnl(single),
+                "multi_variant_paper_pnl": group_pnl(multi),
+                "unkeyed_paper_pnl": group_pnl(unkeyed),
+            },
         }
 
     def grouped(field):
