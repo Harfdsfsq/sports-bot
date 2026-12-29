@@ -192,6 +192,16 @@ def test_discovery_accounts_for_every_received_dict_row_by_endpoint(monkeypatch,
             + counts["other_local_date"] + counts["target_date_rows"]
         )
 
+    dates = stats["fixture_rejection_date_accounting"]
+    assert dates["events_v2"] == {
+        "target_date": {"missing_event_id": 1, "missing_home_name": 1, "missing_away_name": 1, "excluded_status": 1},
+        "other_date": {}, "unparseable_date": {"missing_or_invalid_kickoff": 1},
+    }
+    assert dates["predictions_v2"]["unparseable_date"] == {"missing_or_invalid_kickoff": 1}
+    ids = stats["target_date_provider_id_accounting"]
+    assert ids["distinct_positive_ids"] == ids["shared_positive_ids"] == 1
+    assert ids["events_only_positive_ids"] == ids["predictions_only_positive_ids"] == 0
+
 
 def test_shared_inventory_filters_are_in_disjoint_row_accounting(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
@@ -245,7 +255,8 @@ def test_same_pass_league_label_recovery_is_exact_and_does_not_bypass_filters(mo
     raw = {**fixture(kickoff), "league": {"id": 7, "name": "Premier League"}}
     unlabeled = {**raw, "league": None, "league_id": 7}
     events = [
-        {**unlabeled, "id": 50},  # recover exact ID
+        {**unlabeled, "id": 50},  # recover exact ID, no prediction for this event
+        unlabeled,  # same recovered event ID also occurs in the predictions response
         {**unlabeled, "id": 51, "league_id": 8},  # no binding
         {**unlabeled, "id": 53, "status": "cancelled"},
         {**unlabeled, "id": 54, "home_team": {"id": 10, "name": "Home City U19"}},
@@ -267,7 +278,7 @@ def test_same_pass_league_label_recovery_is_exact_and_does_not_bypass_filters(mo
     matches, stats = asyncio.run(fetch_bzzoiro(SimpleNamespace(app_timezone="Europe/Moscow"), local_date))
     assert events == before
     assert len(calls) == stats["requests"] == 2
-    assert [m.source_event_id for m in matches] == ["50", "58", "42"]
+    assert [m.source_event_id for m in matches] == ["50", "42", "58", "42"]
     recovered = matches[0]
     assert recovered.league_name == "Premier League"
     assert recovered.metadata["bzzoiro_fixture_witness"]["league"] is None
@@ -275,13 +286,27 @@ def test_same_pass_league_label_recovery_is_exact_and_does_not_bypass_filters(mo
     assert binding["league_id"] == "7" and binding["league"] == "Premier League"
     assert binding["source_event_id"] == "42" and binding["source_endpoint"] == "predictions_v2"
     assert datetime.fromisoformat(binding["observed_at_utc"]) < kickoff
-    assert "bzzoiro_league_label_binding" not in matches[1].metadata
+    assert "bzzoiro_league_label_binding" not in matches[2].metadata
     assert not recovered.metadata["bzzoiro_has_prediction"]
-    assert stats["same_pass_league_label_recovery"] == {"unambiguous_league_ids": 1, "target_date_rows_recovered": 1}
+    assert stats["same_pass_league_label_recovery"] == {"unambiguous_league_ids": 1, "target_date_rows_recovered": 2}
     accounting = stats["fixture_row_accounting"]["events_v2"]
     assert accounting["received_rows"] == sum(accounting["parser_rejections"].values()) + accounting["target_date_rows"]
     assert accounting["parser_rejections"]["low_quality_inventory"] == 1
     assert accounting["parser_rejections"]["excluded_status"] == 1
+
+    dates = stats["fixture_rejection_date_accounting"]["events_v2"]
+    assert dates["other_date"] == {"unknown_league_with_provider_id": 1}
+    assert dates["target_date"]["unknown_league_with_provider_id"] == 2
+    for reason, count in accounting["parser_rejections"].items():
+        assert sum(bucket.get(reason, 0) for bucket in dates.values()) == count
+    ids = stats["target_date_provider_id_accounting"]
+    assert ids == {
+        "events_v2_distinct_positive_ids": 3, "predictions_v2_distinct_positive_ids": 1,
+        "distinct_positive_ids": 3, "shared_positive_ids": 1, "events_only_positive_ids": 2,
+        "predictions_only_positive_ids": 0, "recovered_distinct_positive_ids": 2,
+        "recovered_without_prediction_positive_ids": 1,
+        "accepted_rows_without_unambiguous_positive_id": {"events_v2": 0, "predictions_v2": 0},
+    }
 
 
 @pytest.mark.parametrize("conflict", ["different_label", "multiple_ids", "multiple_labels", "late_prediction", "wrong_date"])

@@ -617,29 +617,70 @@ async def fetch_bzzoiro(settings: Settings, local_date: str) -> tuple[list[Match
     bindings = _bzzoiro_same_pass_league_bindings(rows, settings, local_date)
     recovery = {"unambiguous_league_ids": len(bindings), "target_date_rows_recovered": 0}
     stats["same_pass_league_label_recovery"] = recovery
+    # Rejections precede the date gate. Separate their parsed local dates
+    # without changing admission or claiming every rejected row is today's.
+    rejection_dates: dict[str, dict[str, dict[str, int]]] = {
+        endpoint: {bucket: {} for bucket in ("target_date", "other_date", "unparseable_date")}
+        for endpoint in ("events_v2", "predictions_v2")
+    }
+    stats["fixture_rejection_date_accounting"] = rejection_dates
+    accepted_ids: dict[str, set[str]] = {endpoint: set() for endpoint in rejection_dates}
+    accepted_without_positive_id = dict.fromkeys(rejection_dates, 0)
+    recovered_event_ids: set[str] = set()
     for row, observed, endpoint in rows:
         accounting = stats["fixture_row_accounting"][endpoint]
+        event = row["event"] if endpoint == "predictions_v2" else row
+        raw_start = nested(event, "event_date", "start_time", "commence_time", "date", "kickoff")
+        parsed_date = local_date_for(settings, to_utc(raw_start))
         binding = None
         if endpoint == "events_v2":
-            raw_start = nested(row, "event_date", "start_time", "commence_time", "date", "kickoff")
             league_id = _bzzoiro_witness_id(row, *_BZZOIRO_LEAGUE_ID_PATHS)
-            if league_id is not None and local_date_for(settings, to_utc(raw_start)) == local_date:
+            if league_id is not None and parsed_date == local_date:
                 binding = bindings.get(league_id)
+        row_rejections: dict[str, int] = {}
         match = bzzoiro_row_to_match(
-            row, settings, observed_at=observed, rejection_counts=accounting["parser_rejections"],
+            row, settings, observed_at=observed, rejection_counts=row_rejections,
             league_binding=binding,
         )
+        bucket = "target_date" if parsed_date == local_date else ("other_date" if parsed_date else "unparseable_date")
+        for reason, count in row_rejections.items():
+            previous = accounting["parser_rejections"].get(reason, 0)
+            accounting["parser_rejections"][reason] = previous + count
+            date_counts = rejection_dates[endpoint][bucket]
+            date_counts[reason] = date_counts.get(reason, 0) + count
         if match is None:
             continue
         if local_date_for(settings, match.commence_time) != local_date:
             accounting["other_local_date"] += 1
             continue
         accounting["target_date_rows"] += 1
+        sid = _bzzoiro_witness_id(event, "id", "event_id")
+        if sid is not None and sid == match.source_event_id:
+            accepted_ids[endpoint].add(sid)
+        else:
+            accepted_without_positive_id[endpoint] += 1
         if "bzzoiro_league_label_binding" in match.metadata:
             recovery["target_date_rows_recovered"] += 1
+            if sid is not None and sid == match.source_event_id:
+                recovered_event_ids.add(sid)
         matches.append(match)
     stats["matches_built"] = len(matches)
     stats["matches_for_target_date"] = len(matches)
+    events_ids = accepted_ids["events_v2"]
+    prediction_ids = accepted_ids["predictions_v2"]
+    # Count distinct provider IDs, not distinct canonical fixtures. Shared
+    # IDs may still be disputed downstream; no raw IDs leave this receipt.
+    stats["target_date_provider_id_accounting"] = {
+        "events_v2_distinct_positive_ids": len(events_ids),
+        "predictions_v2_distinct_positive_ids": len(prediction_ids),
+        "distinct_positive_ids": len(events_ids | prediction_ids),
+        "shared_positive_ids": len(events_ids & prediction_ids),
+        "events_only_positive_ids": len(events_ids - prediction_ids),
+        "predictions_only_positive_ids": len(prediction_ids - events_ids),
+        "recovered_distinct_positive_ids": len(recovered_event_ids),
+        "recovered_without_prediction_positive_ids": len(recovered_event_ids - prediction_ids),
+        "accepted_rows_without_unambiguous_positive_id": accepted_without_positive_id,
+    }
     return matches, stats
 
 
