@@ -216,3 +216,70 @@ def test_reporting_window_requires_valid_aware_cutoff(start):
     h, rules, clv = cohort()
     with pytest.raises(ValueError, match="reporting_since"):
         evaluate(h, NOW, rules=rules, code_hash="test", clv=clv, reporting_since=start)
+
+
+def test_future_experiment_is_separate_and_only_after_frozen_admission(monkeypatch):
+    from app.services.forward_probability_experiment import EXPERIMENT
+
+    h, rules, clv = cohort()
+    first = min(h.data["priced_totals_trials"], key=lambda row: row["created_at"])
+    # The newer alias must not be re-admitted merely because it is after the experiment start.
+    alias = deepcopy(first)
+    alias.update(id="newer", created_at=(datetime.fromisoformat(first["created_at"]) + timedelta(minutes=5)).isoformat())
+    h.data["priced_totals_trials"].append(alias)
+    cutoff = datetime.fromisoformat(first["created_at"]) + timedelta(minutes=1)
+    monkeypatch.setattr("app.services.forward_probability_experiment.EXPERIMENT", {
+        **EXPERIMENT, "starts_at_utc": cutoff.isoformat(),
+        "original_cohort_id": "test-cohort", "original_code_hash": "test",
+    })
+    frozen = deepcopy(h.data)
+    original = evaluate(h, NOW, rules=rules, code_hash="test", clv=clv)
+    with_experiment = evaluate(h, NOW, rules=rules, code_hash="test", clv=clv, future_probability_experiment=True)
+    exp = with_experiment.pop("future_probability_experiment")
+    assert with_experiment == original and h.data == frozen
+    assert exp["eligible"] == 23 and exp["paired_count"] == 23
+    assert exp["excluded"] == {"outside_future_creation_window": 1}
+    assert exp["metrics"]["fixed_blend"]["mean_probability"] == pytest.approx(.75*.3 + .25*.9)
+    assert exp["metrics"]["fixed_blend"]["brier"] == pytest.approx((1-.45)**2)
+    assert exp["status"] == "collecting" and exp["automatic_promotion"] is False
+    assert exp["blend_minus_market_brier_interval_95"] is None
+
+
+def test_future_experiment_refuses_wrong_lineage_and_unstarted_window():
+    from app.services.forward_probability_experiment import EXPERIMENT, summarize_experiment
+
+    original = {
+        "cohort_id": EXPERIMENT["original_cohort_id"], "code_hash": EXPERIMENT["original_code_hash"],
+    }
+    start = datetime.fromisoformat(EXPERIMENT["starts_at_utc"])
+    assert summarize_experiment([], original, start - timedelta(seconds=1))["status"] == "awaiting_start"
+    assert summarize_experiment([], {**original, "code_hash": "new"}, start)["status"] == "incompatible_frozen_lineage"
+    empty = summarize_experiment([], original, start)
+    assert empty["paired_count"] == 0 and empty["status"] == "collecting"
+    assert empty["metrics"]["fixed_blend"]["brier"] is None
+
+
+def test_future_experiment_excludes_nonbinary_anchor_and_invalid_result():
+    from app.services.forward_probability_experiment import EXPERIMENT, summarize_experiment
+
+    original = {
+        "cohort_id": EXPERIMENT["original_cohort_id"], "code_hash": EXPERIMENT["original_code_hash"],
+    }
+    start = datetime.fromisoformat(EXPERIMENT["starts_at_utc"])
+    now = start + timedelta(days=2)
+    row = {
+        "created_at": start.isoformat(), "kickoff": (start + timedelta(hours=2)).isoformat(),
+        "anchor": {"point": 2.5, "market": .4, "current_goals": .6},
+        "status": "resolved", "resolved_at": (start + timedelta(hours=4)).isoformat(), "total": 3,
+    }
+    rows = [row, {**row, "status": "pending"}, {**row, "total": 2.5},
+            {**row, "anchor": {**row["anchor"], "point": 3.0}},
+            {**row, "anchor": {**row["anchor"], "market": True}}]
+    frozen = deepcopy(rows)
+    out = summarize_experiment(rows, original, now)
+    assert rows == frozen
+    assert out["eligible"] == 2 and out["pending"] == 1 and out["paired_count"] == 1
+    assert out["excluded"] == {"not_half_goal_anchor": 1, "invalid_resolved_result": 1,
+                               "invalid_paired_probabilities": 1}
+    assert out["metrics"]["fixed_blend"]["mean_probability"] == pytest.approx(.45)
+    assert out["utc_fixture_days"] == 1

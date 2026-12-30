@@ -94,7 +94,7 @@ def reliability_diagnostics(rows, model):
     }
 
 
-def evaluate(history, now, *, rules=None, code_hash=None, clv=None, reporting_since: datetime | None = None):
+def evaluate(history, now, *, rules=None, code_hash=None, clv=None, reporting_since: datetime | None = None, future_probability_experiment: bool = False):
     if reporting_since is not None and (reporting_since.utcoffset() is None or reporting_since > now):
         raise ValueError("reporting_since must be timezone-aware and not later than evaluation time")
     rules = rules or policy()
@@ -239,6 +239,10 @@ def evaluate(history, now, *, rules=None, code_hash=None, clv=None, reporting_si
     # admission and deduplication. Never re-admit a newer alias just because its
     # older original prediction is outside the reporting period.
     reporting = {}
+    if future_probability_experiment:
+        from app.services.forward_probability_experiment import summarize_experiment
+
+        reporting["future_probability_experiment"] = summarize_experiment(rows, state, now)
     if reporting_since is not None:
         window = [
             row for row in rows
