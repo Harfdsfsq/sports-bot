@@ -72,6 +72,28 @@ def flatten_prediction(payload):
     return result
 
 
+def target_timing_bands(targets, now):
+    """Count distinct ordered fixture labels/times, not verified match identities."""
+    counts = {"30_to_45_minutes": 0, "over_45_to_75_minutes": 0, "over_75_minutes": 0}
+    seen = set()
+    for match in targets:
+        key = (match.home_team, match.away_team, match.commence_time)
+        if key in seen:
+            continue
+        seen.add(key)
+        lead = match.commence_time - now
+        band = ("30_to_45_minutes" if lead <= timedelta(minutes=45)
+                else "over_45_to_75_minutes" if lead <= timedelta(minutes=75)
+                else "over_75_minutes")
+        counts[band] += 1
+    return counts
+
+
+def lineup_status_receipt(payload):
+    value = payload.get("lineup_status") if isinstance(payload, dict) else None
+    return value if value in ("confirmed", "predicted", "unavailable") else "unknown"
+
+
 async def enrich(provider, matches, contexts, stats):
     now = datetime.now(UTC)
     targets = [
@@ -101,6 +123,9 @@ async def enrich(provider, matches, contexts, stats):
         "prediction_records": 0,
         "fixtures_matched": 0,
         "skip_reasons": {},
+        "target_selection_observed_at_utc": now.isoformat(),
+        "target_timing_bands": target_timing_bands(targets, now),
+        "lineup_evidence_receipts": [],
     }
 
     def skip(reason):
@@ -179,6 +204,18 @@ async def enrich(provider, matches, contexts, stats):
                 report["last_error_type"] = type(exc).__name__
                 failure(kind, type(exc).__name__)
                 return None, None
+
+        async def get_with_receipt(path, ttl, kickoff):
+            # Observe the existing call only, preserving its request and cache decisions.
+            before_cache, before_requests = report["cache_hits"], report["requests"]
+            payload, stamp = await get(path, ttl=ttl)
+            transport = ("cache" if report["cache_hits"] > before_cache
+                         else "network" if report["requests"] > before_requests else "not_attempted")
+            return payload, {
+                "transport": transport,
+                "observed_at_utc": stamp.isoformat() if stamp else None,
+                "observed_before_fixture_kickoff": bool(stamp and stamp < kickoff),
+            }
 
         predictions = []
         # The API declares date-time bounds: equal date-only strings formed an
@@ -301,7 +338,15 @@ async def enrich(provider, matches, contexts, stats):
                 skip("optional_detail_limit")
                 continue
             report["detail_attempts"] += 1
-            detail, _ = await get("/events/" + sid + "/", ttl=3600)
+            receipt = {
+                "match_key": match.match_key,
+                "home": match.home_team, "away": match.away_team,
+                "fixture_kickoff": match.commence_time.isoformat(), "provider_event_id": sid,
+                "prediction_observed_at_utc": observed.isoformat() if observed else None,
+            }
+            report["lineup_evidence_receipts"].append(receipt)
+            detail, receipt["detail"] = await get_with_receipt("/events/" + sid + "/", 3600, match.commence_time)
+            receipt["detail"]["identity_admitted"] = False
             if (
                 not isinstance(detail, dict)
                 or str(detail.get("id")) != sid
@@ -309,6 +354,20 @@ async def enrich(provider, matches, contexts, stats):
             ):
                 continue
             report["details"] += 1
+            receipt["detail"]["identity_admitted"] = True
+            provider_kickoff = None
+            raw_kickoff = detail.get("event_date")
+            if isinstance(raw_kickoff, str):
+                try:
+                    parsed = datetime.fromisoformat(raw_kickoff.replace("Z", "+00:00"))
+                    if parsed.utcoffset() is not None:
+                        provider_kickoff = parsed
+                except ValueError:
+                    pass
+            receipt["detail"]["provider_kickoff"] = provider_kickoff.isoformat() if provider_kickoff else None
+            receipt["detail"]["provider_kickoff_exact"] = bool(
+                provider_kickoff is not None and provider_kickoff == match.commence_time
+            )
             context.payload["event"] = {
                 **detail,
                 "home_team": event_identity(detail)["home"],
@@ -334,19 +393,32 @@ async def enrich(provider, matches, contexts, stats):
                 if k in detail
             }
             if os.getenv("BZZOIRO_V2_NATIVE_EXTRA_FACTS_ENABLED", "false").lower() == "true":
-                availability, _ = await get("/events/" + sid + "/availability/", ttl=600)
-                if isinstance(availability, dict) and str(availability.get("event_id")) == sid:
+                availability, receipt["availability"] = await get_with_receipt(
+                    "/events/" + sid + "/availability/", 600, match.commence_time
+                )
+                availability_valid = isinstance(availability, dict) and str(availability.get("event_id")) == sid
+                receipt["availability"]["same_event_id"] = availability_valid
+                if availability_valid:
                     context.details["bzzoiro_available"] = availability.get("available", {})
+                    flags = availability.get("available")
+                    flag = flags.get("lineups") if isinstance(flags, dict) else None
+                    receipt["availability"]["lineups_flag"] = flag if type(flag) is bool else None
+                    receipt["availability"]["lineup_status"] = lineup_status_receipt(availability)
                     if (availability.get("available") or {}).get("lineups") and availability.get(
                         "lineup_status"
                     ) == "confirmed":
-                        lineup, _ = await get("/events/" + sid + "/lineups/", ttl=600)
-                        if (
-                            isinstance(lineup, dict)
-                            and str(lineup.get("event_id")) == sid
-                            and lineup.get("lineup_status") == "confirmed"
-                        ):
+                        lineup, receipt["lineup"] = await get_with_receipt(
+                            "/events/" + sid + "/lineups/", 600, match.commence_time
+                        )
+                        lineup_valid = isinstance(lineup, dict) and str(lineup.get("event_id")) == sid
+                        receipt["lineup"]["same_event_id"] = lineup_valid
+                        if lineup_valid:
+                            receipt["lineup"]["lineup_status"] = lineup_status_receipt(lineup)
+                        if lineup_valid and lineup.get("lineup_status") == "confirmed":
                             context.details["bzzoiro_confirmed_lineups"] = lineup.get("lineups")
+                            receipt["lineup"]["confirmed_payload_nonempty"] = (
+                                isinstance(lineup.get("lineups"), (dict, list)) and bool(lineup.get("lineups"))
+                            )
                 h2h, _ = await get("/events/" + sid + "/h2h/", ttl=21600)
                 if isinstance(h2h, dict) and isinstance(h2h.get("recent_matches"), list):
                     context.details["bzzoiro_h2h"] = h2h
