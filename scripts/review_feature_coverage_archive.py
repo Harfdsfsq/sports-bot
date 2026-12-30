@@ -142,6 +142,79 @@ def context_report(observations: list[Any], as_of: datetime | None = None) -> di
     }
 
 
+
+def observation_timing_report(
+    observations: list[Any], started: datetime | None, as_of: datetime | None,
+) -> dict[str, Any]:
+    """Describe archived timestamp relationships, not when full features were available."""
+    valid_window = started is not None and as_of is not None and started <= as_of
+    by_provider: dict[str, Counter[str]] = defaultdict(Counter)
+
+    def band(value: Any) -> str:
+        stamp = timestamp(value)
+        if stamp is None:
+            return "missing_or_invalid"
+        if not valid_window or started is None or as_of is None:
+            return "run_window_unproven"
+        if stamp < started:
+            return "before_run_start"
+        if stamp == started:
+            return "at_run_start"
+        if stamp <= as_of:
+            return "after_run_start_by_coverage"
+        return "after_coverage"
+
+    invalid = 0
+    for raw in observations:
+        provider = key(mapping(raw).get("provider"))
+        if provider is None:
+            invalid += 1
+            continue
+        c = by_provider[provider]
+        c["rows"] += 1
+        c["export_observed_at_" + band(raw.get("observed_at"))] += 1
+        # The weather context is a derivative of merged sporting evidence.
+        # Its inherited fields are not an independent provider receipt.
+        if provider == "weather":
+            c["derived_weather_rows_not_independent_receipts"] += 1
+            continue
+        details = mapping(raw.get("details"))
+        source = details.get("daily_source_observed_at")
+        evidence = details.get("daily_evidence_observed_at")
+        c["source_stamp_" + band(source)] += 1
+        c["evidence_stamp_" + band(evidence)] += 1
+        source_at, evidence_at = timestamp(source), timestamp(evidence)
+        if source_at is not None and evidence_at is not None:
+            c["paired_source_evidence_same" if source_at == evidence_at else
+              "paired_source_evidence_different"] += 1
+        # SStats standings have a separate observation stamp. A source
+        # stamp for the form context does not date that extra payload.
+        if provider == "sstats":
+            standings = mapping(details.get("sstats_standings"))
+            payload = mapping(mapping(raw.get("payload")).get("verified_standings"))
+            if standings or payload:
+                c["standings_rows"] += 1
+                c["standings_stamp_" + band(standings.get("observed_at"))] += 1
+                standings_at = timestamp(standings.get("observed_at"))
+                if source_at is not None and standings_at is not None:
+                    c["standings_stamp_after_source" if standings_at > source_at else
+                      "standings_stamp_at_or_before_source"] += 1
+    return {
+        "basis": "archived_timestamp_relationships_not_full_feature_availability",
+        "run_window_valid": valid_window,
+        "invalid_rows": invalid,
+        "providers": {provider: dict(counts) for provider, counts in sorted(by_provider.items())},
+        "note": (
+            "Current runner passes its nominal run start as export observed_at. "
+            "Equal timestamps are not proof that a response or all features existed then. "
+            "Source and registry evidence stamps may refer to a cached or partial context. "
+            "A later standings stamp is a separate observation, not future leakage by itself. "
+            "This report does not establish exact kickoff, trial-time availability, "
+            "feature completeness or model use; weather rows may inherit sporting details."
+        ),
+    }
+
+
 def serving_report(serving: list[Any]) -> dict[str, Any]:
     return {
         "export_rows": len(serving),
@@ -187,6 +260,9 @@ def review_archive(path: str) -> dict[str, Any]:
             "dry_run": True,
             "reported_registry_coverage": coverage,
             "context": context_report(exports[0], timestamp(coverage.get("as_of_utc"))),
+            "observation_timing": observation_timing_report(
+                exports[0], timestamp(summary.get("started_time_utc")), timestamp(coverage.get("as_of_utc")),
+            ),
             "serving": serving_report(exports[1]),
             "line_snapshots": line_report(exports[2]),
         }

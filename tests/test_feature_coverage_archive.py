@@ -116,3 +116,67 @@ def test_context_level_source_stamp_not_per_row_provenance():
     assert s["context_source_stamp_order_unproven"] == 1
     assert s["context_source_stamp_missing_or_invalid"] == 1
     assert reports["sstats_history_rows"] == {}
+
+
+def test_observation_timing_distinguishes_run_source_evidence_and_standings():
+    from scripts.review_feature_coverage_archive import observation_timing_report, timestamp
+
+    before = "2026-12-30T00:01:00Z"
+    start = "2026-12-30T00:02:00Z"
+    after = "2026-12-30T00:05:00Z"
+    later = "2026-12-30T00:06:00Z"
+    coverage = "2026-12-30T00:12:00Z"
+    future = "2026-12-30T00:13:00Z"
+    details = {
+        "daily_source_observed_at": after,
+        "daily_evidence_observed_at": after,
+        "sstats_standings": {"observed_at": later},
+    }
+    report = observation_timing_report([
+        {"provider": "sstats", "observed_at": start, "details": details},
+        {"provider": "sstats", "observed_at": start, "details": {
+            "daily_source_observed_at": before, "daily_evidence_observed_at": start,
+            "sstats_standings": {"observed_at": before},
+        }},
+        {"provider": "sstats", "observed_at": start, "details": {
+            "daily_source_observed_at": future, "daily_evidence_observed_at": "2026-12-30T00:02:00",
+        }, "payload": {"verified_standings": {"home": {}}}},
+        {"provider": "espn", "observed_at": start, "details": {"daily_evidence_observed_at": after}},
+        {"provider": "weather", "observed_at": start, "details": details},
+        None,
+    ], timestamp(start), timestamp(coverage))
+    assert report["run_window_valid"] is True
+    assert report["invalid_rows"] == 1
+    s = report["providers"]["sstats"]
+    assert s["rows"] == s["export_observed_at_at_run_start"] == 3
+    assert s["source_stamp_before_run_start"] == 1
+    assert s["source_stamp_after_run_start_by_coverage"] == 1
+    assert s["source_stamp_after_coverage"] == 1
+    assert s["evidence_stamp_missing_or_invalid"] == 1
+    assert s["paired_source_evidence_same"] == s["paired_source_evidence_different"] == 1
+    assert s["standings_rows"] == 3
+    assert s["standings_stamp_after_source"] == s["standings_stamp_at_or_before_source"] == 1
+    assert s["standings_stamp_missing_or_invalid"] == 1
+    assert report["providers"]["espn"]["source_stamp_missing_or_invalid"] == 1
+    assert report["providers"]["weather"] == {
+        "rows": 1, "export_observed_at_at_run_start": 1,
+        "derived_weather_rows_not_independent_receipts": 1,
+    }
+
+
+@pytest.mark.parametrize("coverage", [None, "2026-12-29T00:00:00Z"])
+def test_observation_timing_unproven_window(coverage):
+    from scripts.review_feature_coverage_archive import observation_timing_report, timestamp
+
+    start = "2026-12-30T00:00:00Z"
+    report = observation_timing_report([
+        {"provider": "sstats", "observed_at": start, "details": {
+            "daily_source_observed_at": start, "daily_evidence_observed_at": start,
+        }},
+    ], timestamp(start), timestamp(coverage))
+    assert report["run_window_valid"] is False
+    s = report["providers"]["sstats"]
+    assert s["export_observed_at_run_window_unproven"] == 1
+    assert s["source_stamp_run_window_unproven"] == 1
+    assert s["evidence_stamp_run_window_unproven"] == 1
+    assert "source_stamp_at_run_start" not in s
