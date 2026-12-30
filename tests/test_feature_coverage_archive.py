@@ -98,3 +98,21 @@ def test_non_dry_run_fails_closed(tmp_path, value):
 def test_wrong_export_shape_fails_closed(tmp_path):
     with pytest.raises(ValueError, match="list exports"):
         review_archive(str(archive(tmp_path, {"not": "an observation list"})))
+
+
+def test_context_level_source_stamp_not_per_row_provenance():
+    from scripts.review_feature_coverage_archive import context_report, timestamp
+
+    observed = "2026-12-30T00:02:00Z"
+    as_of = timestamp("2026-12-30T00:12:00Z")
+    reports = context_report([
+        {"provider": "sstats", "observed_at": observed, "details": {"daily_source_observed_at": stamp}}
+        for stamp in ("2026-12-30T00:01:00Z", "2026-12-30T00:05:00Z",
+                      "2026-12-30T00:13:00Z", None)
+    ], as_of)
+    s = reports["providers"]["sstats"]
+    assert s["context_source_stamp_by_export_observation"] == 1
+    assert s["context_source_stamp_after_export_observation_by_coverage"] == 1
+    assert s["context_source_stamp_order_unproven"] == 1
+    assert s["context_source_stamp_missing_or_invalid"] == 1
+    assert reports["sstats_history_rows"] == {}

@@ -486,6 +486,15 @@ class EspnContextProvider:
             stats['partial_contexts_built'] += 1
         confidence = clamp(confidence, 50.0, 74.0)
 
+        evidence = self._injury_evidence_receipt(
+            summary_payload, match.home_team, match.away_team,
+            enabled=bool(getattr(self.settings, 'espn_enable_injuries', True)),
+            scoreboard_only=scoreboard_only,
+        )
+        aggregate = stats.setdefault('injury_evidence', {})
+        for key, count in evidence.items():
+            aggregate[key] = aggregate.get(key, 0) + count
+
         return MatchContext(
             source='espn',
             payload={'event': event, 'probabilities': {'home': probs['home'], 'away': probs['away'], 'draw': probs['draw']}},
@@ -593,6 +602,88 @@ class EspnContextProvider:
         if any(token in lower for token in ('question', 'day-to-day', 'fitness test')):
             return float(getattr(self.settings, 'espn_injury_questionable_weight', 0.35) or 0.35)
         return 0.0
+
+    @staticmethod
+    def _injury_evidence_receipt(
+        payload: dict[str, Any] | None,
+        home_team: str,
+        away_team: str,
+        *,
+        enabled: bool,
+        scoreboard_only: bool,
+    ) -> dict[str, int]:
+        """Aggregate structure-only diagnostics, never infer injury-free teams."""
+        counts: Counter[str] = Counter(contexts=1)
+        if scoreboard_only:
+            counts["summary_not_requested_scoreboard_only"] += 1
+        elif payload is None:
+            counts["summary_missing_or_invalid"] += 1
+        else:
+            counts["summary_object_received"] += 1
+        if not enabled:
+            counts["injury_processing_disabled"] += 1
+            return dict(counts)
+        if payload is None:
+            counts["injury_coverage_unknown_no_summary"] += 1
+            return dict(counts)
+
+        lists: list[list[Any]] = []
+        malformed_fields = 0
+
+        def walk(node: Any) -> None:
+            nonlocal malformed_fields
+            if isinstance(node, dict):
+                for name, value in node.items():
+                    if name == "injuries":
+                        if isinstance(value, list):
+                            lists.append(value)
+                        else:
+                            malformed_fields += 1
+                    else:
+                        walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        walk(payload)
+        counts["injury_collection_lists"] += len(lists)
+        counts["injury_malformed_fields"] += malformed_fields
+        if not lists:
+            counts["injury_coverage_unknown_no_list"] += 1
+        elif not any(lists):
+            counts["injury_coverage_unknown_empty_lists"] += 1
+        else:
+            counts["injury_lists_with_items"] += 1
+
+        # Inspect only explicit team fields; player display names are not team
+        # identity. A nested team object is not converted into a string.
+        home_key, away_key = (canonicalize_team_name(name) for name in (home_team, away_team))
+        for collection in lists:
+            for item in collection:
+                counts["injury_list_items"] += 1
+                if not isinstance(item, dict):
+                    counts["injury_non_object_items"] += 1
+                    continue
+                names = [item.get("teamName")]
+                team = item.get("team")
+                if isinstance(team, dict):
+                    names.extend(team.get(name) for name in ("displayName", "shortDisplayName", "name"))
+                elif isinstance(team, str):
+                    names.append(team)
+                if isinstance(team, dict):
+                    counts["injury_nested_team_items"] += 1
+                keys = {canonicalize_team_name(name) for name in names if isinstance(name, str) and name.strip()}
+                home_match = bool(home_key and home_key in keys)
+                away_match = bool(away_key and away_key in keys)
+                if home_match and away_match:
+                    counts["injury_ambiguous_team_items"] += 1
+                elif home_match:
+                    counts["injury_explicit_home_name_items"] += 1
+                elif away_match:
+                    counts["injury_explicit_away_name_items"] += 1
+                else:
+                    counts["injury_unmapped_team_items"] += 1
+        return dict(counts)
 
     @staticmethod
     def _extract_injury_counts(payload: dict[str, Any], home_team: str, away_team: str) -> tuple[int, int]:

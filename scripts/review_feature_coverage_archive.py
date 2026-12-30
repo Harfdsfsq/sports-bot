@@ -41,7 +41,7 @@ def key(value: Any) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def context_report(observations: list[Any]) -> dict[str, Any]:
+def context_report(observations: list[Any], as_of: datetime | None = None) -> dict[str, Any]:
     counts: dict[str, Counter[str]] = defaultdict(Counter)
     matches: dict[str, set[str]] = defaultdict(set)
     keys_by_provider: dict[str, set[str]] = defaultdict(set)
@@ -90,6 +90,18 @@ def context_report(observations: list[Any]) -> dict[str, Any]:
               "history_both_5_to_7_rows" if minimum >= 5 else
               "history_both_1_to_4_rows" if minimum >= 1 else "history_one_or_both_empty"] += 1
             observed_at = timestamp(raw.get("observed_at"))
+            # The current provider tags reused result-archive rows with
+            # history_observed_at; current history fetches can instead carry a
+            # context-level source timestamp. That is not per-row provenance.
+            source_observed = timestamp(d.get("daily_source_observed_at"))
+            if source_observed is None:
+                c["context_source_stamp_missing_or_invalid"] += 1
+            elif observed_at is not None and source_observed <= observed_at:
+                c["context_source_stamp_by_export_observation"] += 1
+            elif as_of is not None and source_observed <= as_of:
+                c["context_source_stamp_after_export_observation_by_coverage"] += 1
+            else:
+                c["context_source_stamp_order_unproven"] += 1
             for entry in home_history + away_history:
                 h = mapping(entry)
                 history_counts["history_rows"] += 1
@@ -122,6 +134,11 @@ def context_report(observations: list[Any]) -> dict[str, Any]:
         "providers": {p: dict(c, distinct_export_match_keys=len(keys_by_provider[p]))
                       for p, c in sorted(counts.items())},
         "sstats_history_rows": dict(history_counts),
+        "sstats_history_timestamp_note": (
+            "history_observed_at is an explicit row stamp, currently emitted for reused result-archive "
+            "rows; other history rows may have a context-level source timestamp. Missing row stamps "
+            "do not show when the source was fetched or prove future leakage."
+        ),
     }
 
 
@@ -163,12 +180,13 @@ def review_archive(path: str) -> dict[str, Any]:
         exports = [read(name) for name in ("context-observations", "match-serving", "line-snapshots")]
         if not all(isinstance(value, list) for value in exports):
             raise ValueError("Expected three list exports")
+        coverage = mapping(mapping(summary.get("daily_quality")).get("coverage"))
         return {
             "basis": "archived_export_rows_not_model_feature_usage",
             "started_time_utc": summary.get("started_time_utc"),
             "dry_run": True,
-            "reported_registry_coverage": mapping(mapping(summary.get("daily_quality")).get("coverage")),
-            "context": context_report(exports[0]),
+            "reported_registry_coverage": coverage,
+            "context": context_report(exports[0], timestamp(coverage.get("as_of_utc"))),
             "serving": serving_report(exports[1]),
             "line_snapshots": line_report(exports[2]),
         }
