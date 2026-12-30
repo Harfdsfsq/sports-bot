@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -55,6 +56,40 @@ def catalogue_name_matches(target, name):
                  or reviewed_team_alias_match(target, name)))
 
 
+def catalogue_count(value):
+    """SStats OpenAPI ApiResponseOfArrayOfApiSaTeam permits int32 or string."""
+    if type(value) is int:
+        return value if 0 <= value <= 2147483647 else None
+    if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]{0,9})", value):
+        parsed = int(value)
+        return parsed if parsed <= 2147483647 else None
+    return None
+
+
+def catalogue_complete_page(payload):
+    """No partial page, missing count or malformed row can assert uniqueness."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        return [], "invalid_data_shape"
+    rows = payload["data"]
+    if any(not isinstance(row, dict) for row in rows):
+        return [], "invalid_data_row"
+    total = catalogue_count(payload.get("TotalCount"))
+    if total is None:
+        return [], "total_count_missing_or_invalid"
+    if total != len(rows):
+        return [], "total_count_mismatch"
+    # Optional pagination fields must agree when the provider supplies them.
+    for field, expected in (("offset", 0), ("count", len(rows))):
+        if payload.get(field) is not None and catalogue_count(payload[field]) != expected:
+            return [], "pagination_metadata_mismatch"
+    return rows, None
+
+
+def catalogue_outcome(report, reason):
+    outcomes = report.setdefault("response_outcomes", {})
+    outcomes[reason] = outcomes.get(reason, 0) + 1
+
+
 async def discover(provider, matches, bindings, stats):
     report = stats["team_catalogue"] = {"requests": 0, "cache_hits": 0, "bound": 0, "ambiguous": 0}
     found, provenance = {}, {}
@@ -84,6 +119,13 @@ async def discover(provider, matches, bindings, stats):
                         receipt = saved.get("receipt")
                         if observed and timedelta(0) <= datetime.now(UTC) - observed < timedelta(hours=6) and saved.get("negative"):
                             report["negative_cache_hits"] = report.get("negative_cache_hits", 0) + 1
+                            reason = saved.get("negative_reason")
+                            known = ("invalid_data_shape", "invalid_data_row", "total_count_missing_or_invalid",
+                                     "total_count_mismatch", "pagination_metadata_mismatch",
+                                     "no_exact_team", "multiple_exact_ids")
+                            bucket = reason if isinstance(reason, str) and reason in known else "legacy_unknown"
+                            cache_outcomes = report.setdefault("negative_cache_outcomes", {})
+                            cache_outcomes[bucket] = cache_outcomes.get(bucket, 0) + 1
                             continue
                         if observed and timedelta(0) <= datetime.now(UTC) - observed < timedelta(days=7) and verified_lookup(match, side, receipt):
                             report["cache_hits"] += 1
@@ -97,19 +139,22 @@ async def discover(provider, matches, bindings, stats):
                             if response is None:
                                 return found, provenance
                             payload = response.json()
-                            rows = payload.get("data", []) if isinstance(payload, dict) else []
-                            total = payload.get("TotalCount") if isinstance(payload, dict) else None
-                            complete = isinstance(total, int) and not isinstance(total, bool) and total == len(rows)
-                            exact = {str(r.get("id")): r for r in rows if isinstance(r, dict)
-                                     and isinstance(r.get("country"), dict) and r["country"].get("code") == country
+                            rows, page_error = catalogue_complete_page(payload)
+                            exact = {str(r.get("id")): r for r in rows
+                                     if isinstance(r.get("country"), dict) and r["country"].get("code") == country
                                      and catalogue_name_matches(name, r.get("name"))}
-                            if len(exact) != 1 or not complete:
+                            if page_error or len(exact) != 1:
+                                reason = page_error or ("no_exact_team" if not exact else "multiple_exact_ids")
+                                catalogue_outcome(report, reason)
                                 report["ambiguous"] += 1
-                                write_json(path, {"observed_at": datetime.now(UTC).isoformat(), "negative": True})
+                                write_json(path, {"observed_at": datetime.now(UTC).isoformat(), "negative": True,
+                                                  "negative_reason": reason})
                                 continue
                             receipt = {"country": country, "unique_exact": True, "team": next(iter(exact.values()))}
                             if not verified_lookup(match, side, receipt):
+                                catalogue_outcome(report, "invalid_unique_receipt")
                                 continue
+                            catalogue_outcome(report, "complete_unique_exact")
                             write_json(path, {"observed_at": datetime.now(UTC).isoformat(), "receipt": receipt})
                         sid = str(receipt["team"]["id"])
                         if sid in bindings or sid in found:
