@@ -363,6 +363,7 @@ class EspnContextProvider:
         away_prob: float | None = None
         draw_prob: float | None = None
         summary_payload: dict[str, Any] | None = None
+        summary_observed_at: datetime | None = None
 
         scoreboard_only = os.getenv('PUBLICATION_PROFILE') == 'daily_quality' and slug.startswith('usa.ncaa.')
         if not scoreboard_only:
@@ -408,6 +409,7 @@ class EspnContextProvider:
                     payload = self._safe_json(response)
                     if isinstance(payload, dict):
                         summary_payload = payload
+                        summary_observed_at = datetime.now(UTC)
                         predictor = self._extract_predictor(payload)
                         if predictor is not None and (home_prob is None or away_prob is None):
                             maybe_home = self._to_float((predictor.get('homeTeam') or {}).get('gameProjection'))
@@ -494,6 +496,35 @@ class EspnContextProvider:
         aggregate = stats.setdefault('injury_evidence', {})
         for key, count in evidence.items():
             aggregate[key] = aggregate.get(key, 0) + count
+
+        # Keep the per-context receipt in provider stats, not MatchContext:
+        # detail-key heuristics and numeric feature inputs must stay identical.
+        raw_start = event.get("date")
+        provider_start = None
+        if isinstance(raw_start, str):
+            try:
+                parsed = datetime.fromisoformat(raw_start.replace("Z", "+00:00"))
+                if parsed.utcoffset() is not None:
+                    provider_start = parsed
+            except ValueError:
+                pass
+        match_start = match.commence_time
+        pre_kickoff = bool(
+            summary_observed_at is not None and provider_start is not None
+            and match_start.utcoffset() is not None
+            and provider_start == match_start and summary_observed_at < match_start
+        )
+        stats.setdefault("injury_evidence_by_fixture", []).append({
+            "match_key": match.match_key,
+            "match_kickoff": match_start.isoformat(),
+            "provider_event_id": event_id,
+            "provider_kickoff": provider_start.isoformat() if provider_start else None,
+            "league_slug": slug,
+            "summary_observed_at_utc": summary_observed_at.isoformat() if summary_observed_at else None,
+            "summary_pre_exact_kickoff": pre_kickoff,
+            "structure_counts": evidence,
+            "legacy_numeric_counts": {"home": home_injuries, "away": away_injuries},
+        })
 
         return MatchContext(
             source='espn',

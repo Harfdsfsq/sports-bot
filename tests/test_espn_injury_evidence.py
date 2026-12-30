@@ -59,7 +59,7 @@ def test_receipt_only_changes_stats_not_context_or_requests(monkeypatch):
     now = datetime.now(UTC)
     m = Match("test", "1", "soccer", "Premier League", "Home United", "Away Town",
               now + timedelta(hours=4), "Home United", "Away Town", "Premier League", metadata={})
-    event = {"id": "test", "competitions": [{"id": "test", "competitors": [
+    event = {"id": "test", "date": m.commence_time.isoformat(), "competitions": [{"id": "test", "competitors": [
         {"homeAway": "home", "team": {"displayName": "Home United"}},
         {"homeAway": "away", "team": {"displayName": "Away Town"}},
     ]}]}
@@ -89,10 +89,37 @@ def test_receipt_only_changes_stats_not_context_or_requests(monkeypatch):
     assert stats["injury_evidence"]["injury_explicit_home_name_items"] == 1
     # The receipt is deliberately not a replacement for the existing injury input.
     assert context.details["home_injuries"] == 0
+    receipt, = stats["injury_evidence_by_fixture"]
+    assert receipt["match_key"] == m.match_key
+    assert receipt["provider_event_id"] == "test"
+    assert receipt["match_kickoff"] == receipt["provider_kickoff"]
+    assert receipt["summary_pre_exact_kickoff"] is True
+    assert receipt["structure_counts"] == stats["injury_evidence"]
+    assert receipt["legacy_numeric_counts"] == {"home": 0, "away": 0}
+    assert datetime.fromisoformat(receipt["summary_observed_at_utc"]) < m.commence_time
     monkeypatch.setattr(p, "_injury_evidence_receipt", lambda *args, **kwargs: {})
     old_context, old_stats, old_calls = run()
     assert old_context == context
     assert old_calls == calls and len(calls) == 2
-    assert {k: v for k, v in stats.items() if k != "injury_evidence"} == {
-        k: v for k, v in old_stats.items() if k != "injury_evidence"
+    assert {k: v for k, v in stats.items() if k not in {"injury_evidence", "injury_evidence_by_fixture"}} == {
+        k: v for k, v in old_stats.items() if k not in {"injury_evidence", "injury_evidence_by_fixture"}
     }
+
+    for date in (None, m.commence_time.replace(tzinfo=None).isoformat(),
+                 (m.commence_time + timedelta(minutes=1)).isoformat()):
+        event["date"] = date
+        _, checked, checked_calls = run()
+        assert checked["injury_evidence_by_fixture"][0]["summary_pre_exact_kickoff"] is False
+        assert checked_calls == calls
+
+    # Restore the actual structural diagnostic, then exercise a non-object summary.
+    monkeypatch.undo()
+    event["date"] = m.commence_time.isoformat()
+    payload = None
+    missing, missing_stats, missing_calls = run()
+    assert missing is not None
+    missing_receipt, = missing_stats["injury_evidence_by_fixture"]
+    assert missing_receipt["summary_observed_at_utc"] is None
+    assert missing_receipt["summary_pre_exact_kickoff"] is False
+    assert missing_receipt["structure_counts"]["injury_coverage_unknown_no_summary"] == 1
+    assert missing_calls == calls
