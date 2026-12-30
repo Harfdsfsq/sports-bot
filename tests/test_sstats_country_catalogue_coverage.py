@@ -12,6 +12,11 @@ from tests.test_stable_learning_and_lookup import match
     ("Egypt - 2. Division A", "EG", "El Terasanah"),
     ("Egypt - 2nd Division B", "EG", "Orange Sport"),
     ("Jordan - Jordan League", "JO", "Al Baqaa"),
+    ("Iraq - Stars League", "IQ", "Al Quwa Al Jawiya"),
+    ("Cameroon - Elite One", "CM", "Unisport Du Haut Nkam"),
+    ("Spain Amateur - Copa Catalunya", "ES", "UE Tona"),
+    ("Israel - Liga Bet", "IL", "FC Tirat HaCarmel"),
+    ("Morocco - Botola Pro D1", "MA", "Rs Berkane"),
 ])
 def test_explicit_country_prefix_enables_existing_exact_catalogue(league, country, home):
     m = replace(match(), league_name=league, home_team=home, home_team_norm=home.lower(), metadata={})
@@ -28,12 +33,21 @@ def test_explicit_country_prefix_enables_existing_exact_catalogue(league, countr
 @pytest.mark.parametrize("league", [
     "Cup", "Second League", "Friendlies Clubs", "Congo - Premier League, Group A",
     "Rwanda - Premier League", "Egyptian Second League", "Other Egypt - Cup",
+    "Botola Pro", "Iraqi League", "Elite One", "Ligat Ha'al", "Liga Portugal 2",
+    "Gambia - GFA League", "Other Morocco - Cup",
 ])
 def test_unqualified_or_unreviewed_leagues_stay_unbound(league):
     assert country_for(replace(match(), league_name=league)) is None
 
 
-def test_new_prefixes_use_existing_six_request_ceiling(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("leagues", "expected_countries"), [
+    (("Cambodia - Cup", "Egypt - 2. Division A", "Malaysia - Super League", "Jordan - Jordan League"),
+     ["KH", "KH", "EG", "EG", "MY", "MY"]),
+    (("Iraq - Stars League", "Cameroon - Elite One", "Spain Amateur - Copa Catalunya",
+      "Israel - Liga Bet", "Morocco - Botola Pro D1"),
+     ["IQ", "IQ", "CM", "CM", "ES", "ES"]),
+])
+def test_new_prefixes_use_existing_six_request_ceiling(tmp_path, monkeypatch, leagues, expected_countries):
     import asyncio
     from types import SimpleNamespace
 
@@ -64,10 +78,9 @@ def test_new_prefixes_use_existing_six_request_ceiling(tmp_path, monkeypatch):
     provider = SStatsContextProvider(SimpleNamespace(sstats_api_key="test-only"))
     matches = [
         replace(match(), league_name=league, home_team=f"Unknown Home {i}", away_team=f"Unknown Away {i}")
-        for i, league in enumerate(("Cambodia - Cup", "Egypt - 2. Division A",
-                                    "Malaysia - Super League", "Jordan - Jordan League"))
+        for i, league in enumerate(leagues)
     ]
     stats = {"requests": 0}
     assert asyncio.run(sstats_team_lookup.discover(provider, matches, {}, stats)) == ({}, {})
     assert len(calls) == stats["team_catalogue"]["requests"] == 6
-    assert [country for _, country in calls] == ["KH", "KH", "EG", "EG", "MY", "MY"]
+    assert [country for _, country in calls] == expected_countries

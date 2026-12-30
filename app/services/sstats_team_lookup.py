@@ -27,6 +27,7 @@ COUNTRIES = {
     "dr congo": "CD", "republic of korea": "KR", "south korea": "KR",
     # Country codes witnessed in SStats fixture league.country fields.
     "cambodia": "KH", "malaysia": "MY", "egypt": "EG", "jordan": "JO",
+    "iraq": "IQ", "cameroon": "CM", "spain": "ES", "israel": "IL", "morocco": "MA",
 }
 
 
