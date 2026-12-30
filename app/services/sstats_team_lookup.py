@@ -24,6 +24,8 @@ COUNTRIES = {
     "mexico": "MX", "usa": "US", "united states": "US", "el salvador": "SV",
     "panama": "PA", "suriname": "SR", "algeria": "DZ", "congo dr": "CD",
     "dr congo": "CD", "republic of korea": "KR", "south korea": "KR",
+    # Country codes witnessed in SStats fixture league.country fields.
+    "cambodia": "KH", "malaysia": "MY", "egypt": "EG", "jordan": "JO",
 }
 
 
