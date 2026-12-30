@@ -86,3 +86,57 @@ def test_actual_odds_and_variant_concentration_use_same_creation_cohort():
         "tracked_price_count": 0, "mean_tracked": None,
         "settled_price_count": 0, "mean_settled": None,
     }
+
+
+def test_paired_binary_calibration_is_read_only_scoped_and_grouped():
+    start = datetime(2026, 12, 25, 15, 2, tzinfo=UTC)
+    now = start + timedelta(days=3)
+    tz = ZoneInfo("Europe/Moscow")
+
+    def row(match, status, family="totals", point=2.5, final=.8, market=.5, created=start):
+        return {
+            "sport_key": "soccer", "match_key": match, "family": family, "point": point,
+            "published_at": created.isoformat(), "commence_time": (created + timedelta(hours=2)).isoformat(),
+            "status": status, "stake_amount": 1,
+            "final_probability": final, "market_probability": market,
+            "settlement": {"outcome": status, "pnl": 1.0 if status == "won" else -1.0, "settled_at": now.isoformat()},
+        }
+
+    entries = [
+        row("multi", "won"), row("multi", "won"), row("single", "lost", "btts", None),
+        row("", "lost", "spreads", -1.5, .2, .5),
+        row("integer_win", "won", point=3.0),
+        row("integer_loss", "lost", point=3.0),
+        row("quarter", "won", point=2.25),
+        row("dnb", "won", "dnb", None),
+        row("invalid", "won", final=True),
+        row("mismatch", "won"),
+        row("old", "won", created=start - timedelta(seconds=1)),
+    ]
+    entries[-2]["settlement"]["outcome"] = "lost"
+    from copy import deepcopy
+    original = deepcopy(entries)
+    report = shadow_window(entries, start, now, tz)
+    assert entries == original
+    assert report["summary"]["tracked"] == 10
+    c = report["binary_calibration_diagnostics"]
+    assert c["input_rows"] == 10
+    assert c["not_independent_validation"] is True
+    assert c["excluded"] == {
+        "not_proven_binary_market": 4,
+        "missing_or_invalid_paired_probability": 1,
+        "not_consistent_full_win_loss": 1,
+    }
+    import pytest
+    paired = c["summary"]
+    assert paired["paired_rows"] == 4 and paired["distinct_match_keys"] == 2
+    assert paired["unkeyed_rows"] == 1
+    assert paired["observed_win_fraction"] == .5
+    assert paired["final_brier"] == pytest.approx((.04 + .04 + .64 + .04) / 4)
+    assert paired["match_key_equal_weight_final_brier"] == pytest.approx((.04 + .64) / 2)
+    assert paired["market_brier"] == paired["match_key_equal_weight_market_brier"] == .25
+    assert c["by_fixture_day"]["2026-12-25"]["paired_rows"] == 4
+    assert c["by_market_family"]["totals"]["paired_rows"] == 2
+    assert sum(b["paired_rows"] for b in c["fixed_final_probability_bins"]) == 4
+    assert c["fixed_final_probability_bins"][-1]["paired_rows"] == 3
+    assert c["fixed_final_probability_bins"][1]["paired_rows"] == 1
