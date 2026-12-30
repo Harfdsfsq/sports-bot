@@ -389,6 +389,13 @@ def test_sstats_detail_game_wrapper_and_postponed_status(tmp_path,monkeypatch,ne
     assert result['requests']==1 and result['added']==int(finished)
     assert result['checks'][0]['game_status']==row['statusName']
     assert 'response_issue' not in result['checks'][0]
+    receipt = result['checks'][0]['detail_statistics_evidence']
+    assert receipt['exact_requested_game_id'] is True
+    assert receipt['statistics_shape'] == ('object' if nested else 'no_game_wrapper')
+    assert receipt['finished_regulation_row'] is finished
+    assert receipt['existing_result_identity_admitted'] is finished
+    if nested:
+        assert set(receipt['field_pairs'].values()) == {'missing'}
     assert h.run_research([],NOW)['resolved']==int(finished)
 
 

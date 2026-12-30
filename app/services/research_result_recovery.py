@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
+import re
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from app.services.api_budget import BudgetedAsyncClient
 from app.services.daily_match_registry import parse_time
@@ -146,6 +148,67 @@ def relevant_rows(provider, rows, forecasts):
     ]
 
 
+# Documented ApiSaStatistics fields in /Games/{id}, not prematch projections.
+# These are response-shape receipts only, never individual model features.
+_DETAIL_STAT_FIELDS = {
+    "expectedGoals": False,
+    "xgOnTarget": False,
+    "totalShots": True,
+    "shotsOnGoal": True,
+    "shotsInsideBox": True,
+    "bigChances": True,
+}
+
+
+def _detail_stat_number(raw, integer):
+    if isinstance(raw, str):
+        pattern = r"(?:0|[1-9][0-9]*)" if integer else r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+        if len(raw) > 40 or re.fullmatch(pattern, raw) is None:
+            return None
+        raw = float(raw)
+    if type(raw) not in (int, float):
+        return None
+    if isinstance(raw, int) and raw.bit_length() > 1023:
+        return None
+    if not math.isfinite(raw) or raw < 0:
+        return None
+    if integer and (not float(raw).is_integer() or raw > 255):
+        return None
+    return raw
+
+
+def detail_statistics_receipt(wrapper, *, exact_game_id, observed_at):
+    """Distinguish absent, malformed, and paired fields; zero is not proof of coverage."""
+    out = {"observed_at_utc": observed_at.isoformat(), "exact_requested_game_id": exact_game_id}
+    if not exact_game_id:
+        return dict(out, statistics_shape="unbound_response")
+    if not isinstance(wrapper, dict) or not isinstance(wrapper.get("game"), dict):
+        return dict(out, statistics_shape="no_game_wrapper")
+    if "statistics" not in wrapper:
+        return dict(out, statistics_shape="missing")
+    stats = wrapper["statistics"]
+    if stats is None:
+        return dict(out, statistics_shape="null")
+    if not isinstance(stats, dict):
+        return dict(out, statistics_shape="invalid")
+    pairs = {}
+    for field, integer in _DETAIL_STAT_FIELDS.items():
+        raw = [stats.get(field + side) for side in ("Home", "Away")]
+        parsed = [_detail_stat_number(value, integer) for value in raw]
+        if any(value is not None and number is None for value, number in zip(raw, parsed, strict=True)):
+            reason = "invalid"
+        elif all(number is None for number in parsed):
+            reason = "missing"
+        elif any(number is None for number in parsed):
+            reason = "one_side_only"
+        elif parsed == [0, 0]:
+            reason = "paired_numeric_zero"
+        else:
+            reason = "paired_numeric_nonzero"
+        pairs[field] = reason
+    return dict(out, statistics_shape="object", field_pairs=pairs)
+
+
 async def recover_alternative_results(history, settings, now):
     """Bounded detail/date recovery for both research cohorts; shared quotas apply."""
     forecasts = overdue_forecasts(history, now)
@@ -264,9 +327,13 @@ async def recover_alternative_results(history, settings, now):
                 if provider == "sstats":
                     row = payload.get("data", payload) if isinstance(payload, dict) else None
                     # /Games/{id} wraps the game in data.game, unlike /Games/list.
+                    wrapper = row
                     if isinstance(row, dict) and isinstance(row.get("game"), dict):
                         row = row["game"]
                     rows = [row] if isinstance(row, dict) and str(row.get("id")) == key.split(":", 1)[1] else []
+                    probe["detail_statistics_evidence"] = detail_statistics_receipt(
+                        wrapper, exact_game_id=bool(rows), observed_at=datetime.now(UTC)
+                    )
                     if rows:
                         probe["game_status"] = str(row.get("statusName") or "unknown")
                         # Non-final provider states are diagnostics, never a score or void.
@@ -305,6 +372,10 @@ async def recover_alternative_results(history, settings, now):
                     finished_regulation_rows=final_rows,
                     identity_mismatches=final_rows - len(accepted),
                 )
+                if provider == "sstats":
+                    evidence = probe["detail_statistics_evidence"]
+                    evidence["finished_regulation_row"] = final_rows == 1
+                    evidence["existing_result_identity_admitted"] = bool(accepted)
                 probe.update(rows=len(accepted), added=history.ingest(provider, accepted, now))
                 summary["added"] += probe["added"]
                 checks[key].update(status="checked", rows=probe["rows"])
