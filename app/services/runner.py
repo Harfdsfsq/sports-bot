@@ -36,6 +36,7 @@ from app.services.publication_lifecycle import (
 )
 from app.services.publication_tiers import classify_publication_tier
 from app.services.quality import PredictionQualityService
+from app.services.serving_injury_evidence import annotate_serving_injury_evidence
 from app.services.settlement import SettlementService
 from app.services.sheet_export import SheetExportService
 from app.services.telegram import TelegramPublisher
@@ -753,17 +754,26 @@ class PredictionRunner:
                 )
             except Exception as exc:
                 self.provider_runtime_errors["rescue_candidate_export"].append(self._format_exception(exc))
+            serving_rows = [serialize_dataclass(item) for item in match_serving.values()]
+            observation_rows = [
+                serialize_dataclass(observation)
+                for bundle in context_bundles.values()
+                for observation in bundle.contexts
+            ]
+            if self.settings.publish_dry_run:
+                serving_rows = annotate_serving_injury_evidence(
+                    serving_rows, observation_rows,
+                    [(match.match_key, match.commence_time) for match in filtered_matches],
+                    espn_stats.get("injury_evidence_by_fixture"),
+                    started=now_utc, as_of=decision_now_utc,
+                )
             export_paths = self.state.export_payloads(
                 self.settings.storage_export_dir,
                 filtered_matches,
                 publishable_candidates,
                 forecast_rows=forecast_rows,
-                match_serving_rows=[serialize_dataclass(item) for item in match_serving.values()],
-                context_observation_rows=[
-                    serialize_dataclass(observation)
-                    for bundle in context_bundles.values()
-                    for observation in bundle.contexts
-                ],
+                match_serving_rows=serving_rows,
+                context_observation_rows=observation_rows,
                 line_snapshot_rows=[serialize_dataclass(item) for item in line_snapshots],
                 consensus_line_rows=[serialize_dataclass(item) for item in consensus_lines],
                 settings=self.settings,
