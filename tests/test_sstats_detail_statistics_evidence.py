@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from app.services.research_result_recovery import detail_statistics_receipt
+from app.services.research_result_recovery import detail_identity_counts, detail_statistics_receipt
 
 STAMP = datetime(2026, 12, 30, 12, tzinfo=UTC)
 
@@ -63,3 +63,28 @@ def test_integer_field_numeric_schema_and_unknown_fields():
     assert receipt["field_pairs"]["totalShots"] == "invalid"
     assert receipt["field_pairs"]["bigChances"] == "invalid"
     assert "secret" not in repr(receipt)
+
+
+def test_identity_counts_distinguish_time_and_ordered_names_without_raw_values():
+    event = {"home": "Home United", "away": "Away City", "kickoff": STAMP.isoformat()}
+    forecasts = [
+        dict(event),
+        {**event, "kickoff": "2026-12-30T12:15:00+00:00"},
+        {**event, "kickoff": "2026-12-30T12:15:01+00:00"},
+        {**event, "kickoff": "2026-12-30T12:00:00"},
+        {**event, "home": "Different Home", "away": "Different Away"},
+        {**event, "home": event["away"], "away": event["home"]},
+    ]
+    receipt = detail_identity_counts(event, forecasts)
+    assert receipt == {
+        "target_rows": 6,
+        "kickoff_missing_or_invalid": 1,
+        "kickoff_outside_15_minutes": 1,
+        "home_identity_mismatch": 2,
+        "away_identity_mismatch": 2,
+        "both_ordered_names_match": 4,
+        "matched_existing_rule": 2,
+    }
+    assert "Home United" not in repr(receipt)
+    assert STAMP.isoformat() not in repr(receipt)
+    assert detail_identity_counts(None, forecasts) is None

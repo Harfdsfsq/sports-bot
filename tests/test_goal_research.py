@@ -394,9 +394,55 @@ def test_sstats_detail_game_wrapper_and_postponed_status(tmp_path,monkeypatch,ne
     assert receipt['statistics_shape'] == ('object' if nested else 'no_game_wrapper')
     assert receipt['finished_regulation_row'] is finished
     assert receipt['existing_result_identity_admitted'] is finished
+    identity = result['checks'][0]['detail_identity_evidence']
+    assert identity['target_rows'] == 1
+    assert identity['raw_event']['matched_existing_rule'] == 1
+    assert identity['normalized_final'] == (identity['raw_event'] if finished else None)
     if nested:
         assert set(receipt['field_pairs'].values()) == {'missing'}
     assert h.run_research([],NOW)['resolved']==int(finished)
+
+
+@pytest.mark.parametrize("mismatch", ["kickoff", "home", "away", "nonfinal"])
+def test_sstats_shot_fields_do_not_bypass_identity_or_final_status(tmp_path, monkeypatch, mismatch):
+    import asyncio
+    from app.services.research_result_recovery import recover_alternative_results
+
+    h = GoalHistory(tmp_path / "history.json")
+    f = recovery_forecast()
+    f["source_ids"] = {"sstats": "42"}
+    h.data["forecasts"]["f"] = f
+    row = {
+        "id": 42, "date": f["kickoff"], "statusName": "Finished",
+        "homeTeam": {"name": "Home"}, "awayTeam": {"name": "Away"},
+        "season": {"league": {"id": 1}}, "homeFTResult": 2, "awayFTResult": 1,
+    }
+    if mismatch == "kickoff":
+        row["date"] = (datetime.fromisoformat(f["kickoff"]) + timedelta(hours=2)).isoformat()
+    elif mismatch in ("home", "away"):
+        row[mismatch + "Team"]["name"] = "Different Club"
+    else:
+        row["statusName"] = "Not Started"
+    install_recovery_client(monkeypatch, lambda *_: {"data": {"game": row, "statistics": {
+        "totalShotsHome": 5, "totalShotsAway": 6, "shotsOnGoalHome": 2, "shotsOnGoalAway": 1,
+    }}})
+    result = asyncio.run(recover_alternative_results(h, SimpleNamespace(sstats_api_key="fake"), NOW))
+    assert result["requests"] == 1 and result["added"] == 0
+    check = result["checks"][0]
+    assert check["detail_statistics_evidence"]["field_pairs"]["totalShots"] == "paired_numeric_nonzero"
+    assert check["detail_statistics_evidence"]["existing_result_identity_admitted"] is False
+    identity = check["detail_identity_evidence"]
+    raw = identity["raw_event"]
+    if mismatch == "nonfinal":
+        assert raw["matched_existing_rule"] == 1 and identity["normalized_final"] is None
+        assert f["provider_result_status"] == "Not Started"
+    else:
+        assert raw["matched_existing_rule"] == 0
+        assert identity["normalized_final"]["matched_existing_rule"] == 0
+        key = "kickoff_outside_15_minutes" if mismatch == "kickoff" else mismatch + "_identity_mismatch"
+        assert raw[key] == identity["normalized_final"][key] == 1
+        assert "provider_result_status" not in f
+    assert h.data["results"] == {} and f["status"] == "pending"
 
 
 def test_comparison_is_frozen_and_uses_paired_fixture_population(tmp_path):

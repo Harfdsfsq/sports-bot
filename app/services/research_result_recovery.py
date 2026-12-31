@@ -26,6 +26,39 @@ def matching_fixture(result, forecast):
     )
 
 
+def detail_identity_counts(event, forecasts):
+    """Count components of the existing matcher, without exposing names or dates.
+
+    Counts may overlap. This is diagnostic only: a match does not establish
+    independent identity, completeness, or a usable regulation result.
+    """
+    if event is None:
+        return None
+    counts = dict(
+        target_rows=len(forecasts),
+        kickoff_missing_or_invalid=0,
+        kickoff_outside_15_minutes=0,
+        home_identity_mismatch=0,
+        away_identity_mismatch=0,
+        both_ordered_names_match=0,
+        matched_existing_rule=0,
+    )
+    event_time = parse_time(event.get("kickoff"))
+    for forecast in forecasts:
+        forecast_time = parse_time(forecast.get("kickoff"))
+        if event_time is None or forecast_time is None:
+            counts["kickoff_missing_or_invalid"] += 1
+        elif abs(event_time - forecast_time) > timedelta(minutes=15):
+            counts["kickoff_outside_15_minutes"] += 1
+        home_match = same_team_identity(forecast.get("home"), [event.get("home")])
+        away_match = same_team_identity(forecast.get("away"), [event.get("away")])
+        counts["home_identity_mismatch"] += int(not home_match)
+        counts["away_identity_mismatch"] += int(not away_match)
+        counts["both_ordered_names_match"] += int(home_match and away_match)
+        counts["matched_existing_rule"] += int(matching_fixture(event, forecast))
+    return counts
+
+
 def selected_filter_pick(history, row):
     decision = (history.data.get("totals_loss_review") or {}).get("decisions", {}).get(row.get("id")) or {}
     return ((decision.get("pick") or {}).get("reason") == "selected"
@@ -376,6 +409,16 @@ async def recover_alternative_results(history, settings, now):
                     evidence = probe["detail_statistics_evidence"]
                     evidence["finished_regulation_row"] = final_rows == 1
                     evidence["existing_result_identity_admitted"] = bool(accepted)
+                    # Compare the raw status-link matcher and the normalized
+                    # regulation-result matcher on the same existing targets.
+                    # Never use the counts to admit a row or change its status.
+                    probe["detail_identity_evidence"] = {
+                        "target_rows": len(targets),
+                        "raw_event": detail_identity_counts(event if rows else None, targets),
+                        "normalized_final": detail_identity_counts(
+                            normalize_result(provider, rows[0]) if final_rows == 1 else None, targets
+                        ),
+                    }
                 probe.update(rows=len(accepted), added=history.ingest(provider, accepted, now))
                 summary["added"] += probe["added"]
                 checks[key].update(status="checked", rows=probe["rows"])
