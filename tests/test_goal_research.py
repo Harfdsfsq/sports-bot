@@ -599,3 +599,54 @@ def test_current_kickoff_remains_eligible_when_old_forecast_has_same_id(tmp_path
     assert summary["sstats_detail_archived_other_kickoff_ids_skipped"] == 0
     assert len(calls) == 1 and calls[0][0].endswith("/42")
     assert older["status"] == current["status"] == "pending"
+
+
+def test_archived_kickoff_filter_skips_literal_display_spelling_only(tmp_path, monkeypatch):
+    import asyncio
+    import copy
+
+    from app.services.research_result_recovery import recover_alternative_results
+
+    history = GoalHistory(tmp_path / "history.json")
+    original = recovery_forecast(NOW - timedelta(days=4))
+    original.update(home="AmaZulu FC", away="Kruger United", source_ids={"sstats": "42"})
+    history.data["priced_totals_trials"] = [original]
+    archived = _archived_sstats_result(history, original, NOW - timedelta(days=3))
+    assert archived["home"] == "amazulu" and archived["away"] == "kruger united"
+    before = copy.deepcopy(original)
+
+    other = recovery_forecast(NOW - timedelta(days=2))
+    other["source_ids"] = {"sstats": "43"}
+    history.data["forecasts"]["other"] = other
+    calls = install_recovery_client(monkeypatch, lambda *_: {"matches": []})
+    summary = asyncio.run(recover_alternative_results(
+        history, SimpleNamespace(sstats_api_key="fake", football_data_api_key="fake",
+                                 enable_openligadb_context=False), NOW,
+    ))
+    assert summary["sstats_detail_archived_other_kickoff_rows"] == 1
+    assert summary["sstats_detail_archived_other_kickoff_ids_skipped"] == 1
+    assert [url for url, _ in calls if "/Games/" in url] == ["https://api.sstats.net/Games/43"]
+    assert any("football-data" in url and kwargs["params"]["dateFrom"] == original["kickoff"][:10]
+               for url, kwargs in calls)
+    assert original == before
+    assert summary["added"] == 0
+
+
+@pytest.mark.parametrize(("home", "away"), [
+    ("AmaZulu U19 FC", "Kruger United"),
+    ("AmaZulu Reserves FC", "Kruger United"),
+    ("AmaZulu Women FC", "Kruger United"),
+    ("AmaZulu AFC", "Kruger United"),
+    ("AmaZulu", "Kruger"),  # never a token subset
+    ("Kruger United", "AmaZulu FC"),  # never swapped sides
+    ("AmaZulu City FC", "Kruger United"),
+])
+def test_archived_kickoff_display_match_does_not_expand_team_identity(tmp_path, home, away):
+    from app.services.research_result_recovery import archived_sstats_kickoff_mismatches
+
+    history = GoalHistory(tmp_path / "history.json")
+    original = recovery_forecast(NOW - timedelta(days=4))
+    original.update(home="AmaZulu FC", away="Kruger United", source_ids={"sstats": "42"})
+    _archived_sstats_result(history, original, NOW - timedelta(days=3))
+    original.update(home=home, away=away)
+    assert archived_sstats_kickoff_mismatches(history, {"42": [original]}, NOW) == {}

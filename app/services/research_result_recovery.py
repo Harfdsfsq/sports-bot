@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from app.services.api_budget import BudgetedAsyncClient
 from app.services.daily_match_registry import parse_time
-from app.services.fixture_identity import same_team_identity
+from app.services.fixture_identity import same_team_identity, squad_identity
 
 
 def matching_fixture(result, forecast):
@@ -102,6 +102,28 @@ def bind_source_ids(history, forecasts):
             f.setdefault("source_ids", {}).setdefault("sstats", next(iter(ids)))
 
 
+def _archived_team_label_matches(forecast_name, archived_name):
+    """Match literal display differences, not aliases or token subsets.
+
+    Priced trials retain display labels, whereas result_row stores canonical
+    labels. Restrict additional matches to case/spacing and a terminal FC,
+    with the existing ordered identity and squad checks still required.
+    """
+    if not isinstance(forecast_name, str) or not isinstance(archived_name, str):
+        return False
+
+    def display_key(value):
+        return " ".join(value.casefold().split()).removesuffix(" fc")
+
+    candidate = display_key(forecast_name)
+    return bool(
+        candidate
+        and candidate == display_key(archived_name)
+        and squad_identity(forecast_name) == squad_identity(archived_name)
+        and same_team_identity(forecast_name, [archived_name])
+    )
+
+
 def archived_sstats_kickoff_mismatches(history, targets, now):
     """Diagnose already-archived SStats results at a different kickoff.
 
@@ -151,7 +173,11 @@ def archived_sstats_kickoff_mismatches(history, targets, now):
                 and created < original
                 and created < observed
                 and abs(kickoff - original) > timedelta(minutes=15)
-                and all(f.get(key) == result.get(key) for key in ("home", "away"))
+                and all(
+                    f.get(key) == result.get(key)
+                    or _archived_team_label_matches(f.get(key), result.get(key))
+                    for key in ("home", "away")
+                )
             ):
                 stale.append(f)
         if stale:
