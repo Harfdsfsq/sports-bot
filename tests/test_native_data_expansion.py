@@ -151,7 +151,12 @@ def football_payloads(now):
         "name": "Premier League",
         "area": {"name": "England"},
         "plan": "TIER_ONE",
-        "currentSeason": {"startDate": f"{now.year}-01-01", "endDate": f"{now.year}-12-31"},
+        # Synthetic season must cover the eight historical matchdays and
+        # the future fixture even across the UTC New Year boundary.
+        "currentSeason": {
+            "startDate": (now - timedelta(days=60)).date().isoformat(),
+            "endDate": (now + timedelta(days=60)).date().isoformat(),
+        },
     }
     rows = []
     for team_id, name in [(10, "Arsenal"), (11, "Chelsea")]:
@@ -170,7 +175,23 @@ def football_payloads(now):
     return comp, rows
 
 
-@pytest.mark.parametrize("change", ["valid", "youth", "future", "extra_without_regulation", "ambiguous_competition"])
+@pytest.mark.parametrize(
+    "now",
+    [datetime(2026, 12, 31, 23, 1, tzinfo=UTC), datetime(2027, 1, 1, 0, 1, tzinfo=UTC)],
+)
+def test_football_payload_season_covers_history_and_future_across_year_boundary(now):
+    comp, rows = football_payloads(now)
+    season = comp["currentSeason"]
+    start = datetime.fromisoformat(season["startDate"] + "T00:00:00+00:00")
+    end = datetime.fromisoformat(season["endDate"] + "T23:59:59+00:00")
+    assert start <= fixture(now).commence_time <= end
+    assert len(rows) == 16
+    assert all(start <= datetime.fromisoformat(row["utcDate"]) < now for row in rows)
+
+
+@pytest.mark.parametrize(
+    "change", ["valid", "youth", "future", "extra_without_regulation", "ambiguous_competition", "outside_season"]
+)
 def test_football_data_empty_schedule_still_fetches_verified_history(tmp_path, monkeypatch, change):
     from app.config import Settings
     from app.providers.football_data import FootballDataContextProvider
@@ -189,6 +210,8 @@ def test_football_data_empty_schedule_still_fetches_verified_history(tmp_path, m
     if change == "extra_without_regulation":
         for r in rows:
             r["score"]["duration"] = "EXTRA_TIME"
+    if change == "outside_season":
+        comp["currentSeason"]["endDate"] = (now - timedelta(days=1)).date().isoformat()
     catalogue = [comp, {**comp, "code": "XX"}] if change == "ambiguous_competition" else [comp]
 
     def response(url, params):
