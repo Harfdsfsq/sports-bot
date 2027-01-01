@@ -650,3 +650,29 @@ def test_archived_kickoff_display_match_does_not_expand_team_identity(tmp_path, 
     _archived_sstats_result(history, original, NOW - timedelta(days=3))
     original.update(home=home, away=away)
     assert archived_sstats_kickoff_mismatches(history, {"42": [original]}, NOW) == {}
+
+
+def test_reviewed_result_scope_diagnostic_cannot_admit_name_mismatch(tmp_path, monkeypatch):
+    import asyncio
+    from app.services.research_result_recovery import recover_alternative_results
+    kickoff = datetime(2027, 1, 1, 12, 30, tzinfo=UTC)
+    now = kickoff + timedelta(hours=9)
+    h = GoalHistory(tmp_path / "history.json")
+    f = recovery_forecast(kickoff)
+    f.update(home="millwall", away="wolverhampton wanderers", source_ids={"sstats": "1563376"},
+             competition_name="England - Championship")
+    h.data["forecasts"]["f"] = f
+    country = {"code": "GB-ENG"}
+    row = {"id": 1563376, "date": f["kickoff"], "statusName": "Finished",
+           "homeTeam": {"name": "Millwall", "id": 58, "country": country},
+           "awayTeam": {"name": "Wolves", "id": 39, "country": country},
+           "season": {"league": {"id": 40, "name": "Championship", "country": country}},
+           "homeFTResult": 2, "awayFTResult": 1}
+    calls = install_recovery_client(monkeypatch, lambda *_: {"data": {"game": row, "statistics": {}}})
+    result = asyncio.run(recover_alternative_results(h, SimpleNamespace(sstats_api_key="fake"), now))
+    assert result["requests"] == 1 and result["added"] == 0
+    check = result["checks"][0]
+    assert check["detail_statistics_evidence"]["existing_result_identity_admitted"] is False
+    assert check["reviewed_result_scope_evidence"]["normalized_final_rows_matching_review"] == 1
+    assert h.data["results"] == {} and f["status"] == "pending"
+    assert "provider_result_status" not in f

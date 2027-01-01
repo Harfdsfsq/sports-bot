@@ -445,6 +445,13 @@ async def recover_alternative_results(history, settings, now):
                             normalize_result(provider, rows[0]) if final_rows == 1 else None, targets
                         ),
                     }
+                    from app.services.reviewed_sstats_result_evidence import reviewed_result_scope_counts
+
+                    probe["reviewed_result_scope_evidence"] = reviewed_result_scope_counts(
+                        rows[0] if rows else None,
+                        normalize_result(provider, rows[0]) if final_rows == 1 else None,
+                        targets, key.split(":", 1)[1],
+                    )
                 probe.update(rows=len(accepted), added=history.ingest(provider, accepted, now))
                 summary["added"] += probe["added"]
                 checks[key].update(status="checked", rows=probe["rows"])
