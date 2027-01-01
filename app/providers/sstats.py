@@ -193,6 +193,10 @@ class SStatsContextProvider:
         self._start_history_stage(stats, "archive_reuse")
         stats["rows_fetched"] = len(rows)
         if os.getenv("PUBLICATION_PROFILE") == "daily_quality":
+            if getattr(self.settings, "publish_dry_run", False):
+                from app.services.sstats_history_list_evidence import summarize_initial_history_list
+
+                stats["history_list_statistics_evidence"] = summarize_initial_history_list(rows)
             from app.services.sstats_targeted_history import verified_fixture
             from app.services.team_result_archive import retain_history
 
