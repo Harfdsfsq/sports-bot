@@ -37,6 +37,7 @@ def test_empty_list_is_not_evidence_of_missing_fields():
 
 def test_provider_receipt_is_dry_run_only_and_does_not_change_context(monkeypatch, tmp_path):
     import asyncio
+    import importlib
     from datetime import UTC, datetime, timedelta
 
     from app.providers.sstats import SStatsContextProvider
@@ -63,7 +64,7 @@ def test_provider_receipt_is_dry_run_only_and_does_not_change_context(monkeypatc
         return {}
 
     monkeypatch.setattr(provider, "_fetch_rows", initial)
-    monkeypatch.setattr("app.services.sstats_targeted_history.enrich_team_form", no_extension)
+    monkeypatch.setattr(importlib.import_module("app.services.sstats_targeted_history"), "enrich_team_form", no_extension)
     with_receipt, stats, _ = asyncio.run(provider.fetch_context([match]))
     assert stats["rows_fetched"] == 3
     assert stats["history_list_statistics_evidence"]["nested_field_presence"] == {"expectedGoals:both_non_null": 1}
