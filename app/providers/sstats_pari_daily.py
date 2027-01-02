@@ -253,6 +253,7 @@ class SStatsPariDailyProvider:
         stats["attempted_match_keys"] = [m.match_key for m in targets]
         blocked = False
         ceiling = self.limit if confirmation or known_only or self.limit <= 4 else self.limit - 4
+        used_at_entry = self.used
         stats.update(
             collection_request_limit=ceiling,
             physical_request_limit=self.limit,
@@ -482,6 +483,33 @@ class SStatsPariDailyProvider:
                         stats["known_id_recoveries"] = stats.get("known_id_recoveries", 0) + 1
                 else:
                     skip("no_usable_current_odds")
+            # Accounting only: a candidate, a planned detail lookup, an
+            # attempted lookup and a recovered quote are distinct denominators.
+            # Do not change the existing request order, budgets or registry
+            # retry semantics. A lookup attempt is not proof of transport.
+            planned_fallbacks = sum(event is None for _, event, _ in lookups)
+            attempted_fallbacks = stats["known_id_fallback_attempts"]
+            recovered_fallbacks = stats.get("known_id_recoveries", 0)
+            stats["fallback_work_accounting"] = {
+                "basis": "registered_unique_id_detail_lookup_plan_not_transport",
+                "candidates": len(known_fallbacks),
+                "planned": planned_fallbacks,
+                "not_planned_normal_cap": len(known_fallbacks) - planned_fallbacks,
+                "lookup_attempts": attempted_fallbacks,
+                "planned_without_lookup_attempt": planned_fallbacks - attempted_fallbacks,
+                "recovered_quote_matches": recovered_fallbacks,
+                "lookup_without_recovered_quote": attempted_fallbacks - recovered_fallbacks,
+                "blocked_status": stats.get("blocked_status"),
+                "collection_ceiling_reached": self.used >= ceiling,
+            }
+            stats["request_budget_accounting"] = {
+                "used_at_entry": used_at_entry,
+                "used_at_exit": self.used,
+                "requests_counted_this_call": stats["requests"],
+                "collection_ceiling": ceiling,
+                "physical_ceiling": self.limit,
+                "collection_remaining_at_exit": max(0, ceiling - self.used),
+            }
         return result, stats, preview
 
     @staticmethod

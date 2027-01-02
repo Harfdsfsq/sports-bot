@@ -330,8 +330,11 @@ def test_pari_bookmarked_detail_can_recover_after_list_read_timeout(tmp_path, mo
     assert bool(offers.get(m.match_key)) is not wrong_fixture
 
 
-@pytest.mark.parametrize(("list_result", "expected"), [("empty", 2), ("timeout", 6), ("blocked", 0)])
-def test_pari_failed_list_expands_fallbacks_within_collection_budget(tmp_path, monkeypatch, list_result, expected):
+@pytest.mark.parametrize(("list_result", "expected", "prior_used"), [
+    ("empty", 2, 0), ("timeout", 6, 0), ("blocked", 0, 0), ("timeout", 3, 3),
+])
+def test_pari_failed_list_expands_fallbacks_within_collection_budget(tmp_path, monkeypatch, list_result, expected,
+                                                                    prior_used):
     import httpx
 
     from app.providers.sstats_pari_daily import SStatsPariDailyProvider
@@ -365,12 +368,55 @@ def test_pari_failed_list_expands_fallbacks_within_collection_budget(tmp_path, m
 
     client_patch(monkeypatch, "app.providers.sstats_pari_daily", response)
     provider = SStatsPariDailyProvider(SimpleNamespace(sstats_api_key="test-only"))
+    provider.used = prior_used
     offers, stats, _ = asyncio.run(provider.fetch_offers(targets))
     assert detail_ids == list(range(101, 101 + expected))
     assert len(offers) == stats["known_id_fallback_attempts"] == expected
     assert stats["confirmation_requests_reserved"] == 4
-    assert provider.used == (2 if list_result == "timeout" else 1) + expected
+    assert provider.used == prior_used + (2 if list_result == "timeout" else 1) + expected
     assert bool(stats["failed_list_days"]) is (list_result == "timeout")
+    a = stats["fallback_work_accounting"]
+    assert a["candidates"] == 8
+    assert a["planned"] == (8 if list_result == "timeout" else 2)
+    assert a["candidates"] == a["planned"] + a["not_planned_normal_cap"]
+    assert a["planned"] == a["lookup_attempts"] + a["planned_without_lookup_attempt"]
+    assert a["lookup_attempts"] == a["recovered_quote_matches"] + a["lookup_without_recovered_quote"]
+    assert a["recovered_quote_matches"] == expected
+    assert a["blocked_status"] == (429 if list_result == "blocked" else None)
+    b = stats["request_budget_accounting"]
+    assert b["used_at_entry"] == prior_used and b["used_at_exit"] == provider.used
+    assert b["requests_counted_this_call"] == provider.used - prior_used
+    assert b["collection_remaining_at_exit"] == max(0, 8 - provider.used)
+    assert b["physical_ceiling"] == 12 and b["collection_ceiling"] == 8
+
+
+def test_pari_fallback_lookup_without_recovery_is_not_an_unattempted_match(tmp_path, monkeypatch):
+    from app.providers.sstats_pari_daily import SStatsPariDailyProvider
+    from tests.test_native_data_expansion import client_patch, pari_row
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DAILY_PARI_ENABLED", "true")
+    monkeypatch.setenv("DAILY_PARI_REQUEST_LIMIT", "12")
+    now = datetime.now(UTC)
+    m = replace(fixture(now), metadata={"provider_source_ids": {"sstats_pari": "100"}})
+    calls = []
+
+    def response(url, params):
+        calls.append(url)
+        if url.endswith("/matches"):
+            return 200, {"data": [], "TotalCount": 0}
+        row = pari_row(now)
+        row["matchInfo"]["eventId"] = 101  # wrong exact ID, no admission
+        return 200, {"data": row}
+
+    client_patch(monkeypatch, "app.providers.sstats_pari_daily", response)
+    provider = SStatsPariDailyProvider(SimpleNamespace(sstats_api_key="test-only"))
+    offers, stats, _ = asyncio.run(provider.fetch_offers([m]))
+    assert offers == {} and len(calls) == 2
+    accounting = stats["fallback_work_accounting"]
+    assert accounting["candidates"] == accounting["planned"] == accounting["lookup_attempts"] == 1
+    assert accounting["planned_without_lookup_attempt"] == accounting["recovered_quote_matches"] == 0
+    assert accounting["lookup_without_recovered_quote"] == 1
 
 
 def test_native_pari_discovery_binds_ids_without_fabricating_second_quote(tmp_path, monkeypatch):
