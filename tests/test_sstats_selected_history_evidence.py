@@ -178,3 +178,62 @@ def test_targeted_stage_looks_only_at_validated_input(monkeypatch, tmp_path):
     assert report["selected_history_status_evidence"]["sample_status_counts"] == {
         "unique_candidate_finished_marker": 6,
     }
+
+
+def test_played_preview_rebuilds_after_excluding_postponed_unknown_and_administrative(monkeypatch, tmp_path):
+    settings = setup(monkeypatch, tmp_path)
+    settings.sstats_recent_matches = 4
+    provider = SStatsContextProvider(settings)
+    now = datetime.now(UTC)
+    rows = history(now)
+    rows[0].update(status=14, homeFTResult=10)
+    rows[1].update(status=16, homeFTResult=5)
+    rows[2].update(status=18, homeFTResult=3)
+    for i in range(3, 8):
+        rows.append({**rows[2], "id": i + 1, "status": 8, "homeFTResult": 1,
+                     "date": (now - timedelta(days=i + 1)).isoformat()})
+    m = fixture(now)
+    contexts = provider._build_team_form_contexts([m], rows, {
+        "team_form_examples": [], "skip_goal_history_archive": True,
+    })
+    before = deepcopy(rows), deepcopy(contexts)
+    report = summarize_selected_history_status(provider, rows, contexts, [m])["played_status_preview"]
+    assert report["status"] == "compared"
+    assert report["raw_retained_rows"] == 5
+    assert report["raw_excluded_reasons"] == {"not_explicit_played_completion": 3}
+    assert report["affected_sample_rows"] == 6 and report["affected_stage_contexts"] == 1
+    assert report["compared_contexts"] == 1 and report["missing_after_filter"] == 0
+    assert report["recent_counts_changed"] == 0  # older played rows refill the sample
+    assert report["expected_goals_pair_changed"] == 1
+    assert report["max_absolute_expected_goal_delta"] > 0
+    assert before == (rows, contexts)
+    assert not (tmp_path / ".data").exists()
+
+
+def test_played_preview_missing_regulation_score_and_bounds(monkeypatch, tmp_path):
+    import dataclasses
+
+    settings = setup(monkeypatch, tmp_path)
+    provider = SStatsContextProvider(settings)
+    now = datetime.now(UTC)
+    rows = history(now)
+    rows[0]["status"] = 9
+    rows[0]["homeResult"] = rows[0].pop("homeFTResult")
+    rows[1]["status"] = 17
+    m = fixture(now)
+    contexts = provider._build_team_form_contexts([m], rows, {
+        "team_form_examples": [], "skip_goal_history_archive": True,
+    })
+    report = summarize_selected_history_status(provider, rows, contexts, [m])["played_status_preview"]
+    assert report["raw_excluded_reasons"] == {
+        "extra_time_regulation_score_missing": 1, "not_explicit_played_completion": 1,
+    }
+    assert report["affected_sample_rows"] == 4 and report["missing_after_filter"] == 1
+    assert report["compared_contexts"] == 0
+    many = {str(i): contexts[m.match_key] for i in range(13)}
+    report = summarize_selected_history_status(provider, rows, many, [m])["played_status_preview"]
+    assert report["status"] == "bounded_preview_not_run"
+    assert "compared_contexts" not in report
+    unbound = dataclasses.replace(m, away_team="Different", away_team_norm="different")
+    report = summarize_selected_history_status(provider, rows, contexts, [unbound])["played_status_preview"]
+    assert report["status"] == "target_binding_unproven"
