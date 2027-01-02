@@ -7,7 +7,7 @@ regulation result, freshness, eventual admission, or model feature use.
 """
 import math
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from app.services.sstats_history_list_evidence import _FINISHED_MARKERS, _positive_id
@@ -64,7 +64,8 @@ def _played_exclusion(row: dict[str, Any], status: str, goals: dict[str, Any]) -
 
 def _played_status_preview(provider: Any, rows: list[dict[str, Any]], contexts: dict[str, Any],
                            stage_matches: list[Any], filtered: list[dict[str, Any]],
-                           excluded: Counter[str], excluded_projections: set[tuple[Any, ...]]) -> dict[str, Any]:
+                           excluded: Counter[str], excluded_projections: set[tuple[Any, ...]],
+                           collect_initial_receipts: bool = False) -> dict[str, Any]:
     """Bounded isolated rebuild, not an outcome or full prediction comparison."""
     affected: set[str] = set()
     affected_samples = 0
@@ -131,12 +132,23 @@ def _played_status_preview(provider: Any, rows: list[dict[str, Any]], contexts: 
         expected_goals_pair_uncomparable=uncomparable,
         max_absolute_expected_goal_delta=round(max_delta, 6),
     )
+    if collect_initial_receipts:
+        from app.services.sstats_played_form_experiment import collect_receipts
+
+        try:
+            report["future_paired_means"] = collect_receipts(
+                stage_matches, contexts, rebuilt, affected,
+                getattr(provider, "_daily_source_observed_at", None), datetime.now(UTC),
+            )
+        except Exception as exc:
+            report["future_paired_means"] = {"status": "receipt_failed", "error_type": type(exc).__name__}
     return report
 
 
 def summarize_selected_history_status(provider: Any, rows: list[dict[str, Any]],
                                       contexts: dict[str, Any],
-                                      stage_matches: list[Any] | None = None) -> dict[str, Any]:
+                                      stage_matches: list[Any] | None = None, *,
+                                      collect_initial_receipts: bool = False) -> dict[str, Any]:
     """Count selected sample rows against the actual input, without modifying it."""
     samples: Counter[tuple[Any, ...] | None] = Counter()
     form_contexts = 0
@@ -236,6 +248,6 @@ def summarize_selected_history_status(provider: Any, rows: list[dict[str, Any]],
     }
     if stage_matches is not None:
         report["played_status_preview"] = _played_status_preview(
-            provider, rows, contexts, stage_matches, filtered, excluded, excluded_projections
+            provider, rows, contexts, stage_matches, filtered, excluded, excluded_projections, collect_initial_receipts
         )
     return report

@@ -350,7 +350,9 @@ class SStatsContextProvider:
             from app.services.sstats_selected_history_evidence import summarize_selected_history_status
 
             stats["selected_history_status_evidence"] = {
-                "initial_form": summarize_selected_history_status(self, rows, fallback_contexts, soccer_matches),
+                "initial_form": summarize_selected_history_status(
+                    self, rows, fallback_contexts, soccer_matches, collect_initial_receipts=True
+                ),
             }
         self._checkpoint_daily_contexts({**fallback_contexts, **contexts}, "initial_form")
         if os.getenv("PUBLICATION_PROFILE") == "daily_quality":
