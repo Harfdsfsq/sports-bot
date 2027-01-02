@@ -346,6 +346,12 @@ class SStatsContextProvider:
         # Pass 2: fallback from recent team form for matches still lacking context.
         with team_name_cache():
             fallback_contexts = self._build_team_form_contexts(soccer_matches, rows, preview)
+        if os.getenv("PUBLICATION_PROFILE") == "daily_quality" and getattr(self.settings, "publish_dry_run", False):
+            from app.services.sstats_selected_history_evidence import summarize_selected_history_status
+
+            stats["selected_history_status_evidence"] = {
+                "initial_form": summarize_selected_history_status(self, rows, fallback_contexts),
+            }
         self._checkpoint_daily_contexts({**fallback_contexts, **contexts}, "initial_form")
         if os.getenv("PUBLICATION_PROFILE") == "daily_quality":
             # A 45-day window can contain fewer than six games per team.
@@ -438,6 +444,12 @@ class SStatsContextProvider:
                 if older:
                     with team_name_cache():
                         deeper = self._build_team_form_contexts(missing, rows + older, preview)
+                    if getattr(self.settings, "publish_dry_run", False):
+                        from app.services.sstats_selected_history_evidence import summarize_selected_history_status
+
+                        stats["selected_history_status_evidence"]["extended_form"] = summarize_selected_history_status(
+                            self, rows + older, deeper
+                        )
                     improved = {
                         key: value
                         for key, value in deeper.items()

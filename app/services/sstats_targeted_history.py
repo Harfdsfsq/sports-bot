@@ -281,6 +281,10 @@ async def enrich_team_form(provider, matches, seed_rows, stats, preview):
         valid, report["team_result_archive"] = retain_history(provider, valid, observed.isoformat())
     with team_name_cache():
         contexts = provider._build_team_form_contexts(targets, valid, preview) if valid else {}
+    if getattr(provider.settings, "publish_dry_run", False):
+        from app.services.sstats_selected_history_evidence import summarize_selected_history_status
+
+        report["selected_history_status_evidence"] = summarize_selected_history_status(provider, valid, contexts)
     for context in contexts.values():
         context.details["daily_source_observed_at"] = observed.isoformat()
         context.details["sstats_history_scope"] = "verified_team_ids"
