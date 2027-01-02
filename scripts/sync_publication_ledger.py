@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Create durable HARIZON publication/run ledgers from runtime artifacts.
 
 The ledger is the source of truth for daily settlement/accounting.  Controlled
@@ -10,16 +8,20 @@ snapshots and mirrors the same pending/settled rows into .data/state.json so the
 regular settlement service can close them on the next daily-report run.
 """
 
+from __future__ import annotations
+
 import argparse
+import contextlib
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-UTC = timezone.utc
+from app.services.legacy_fallback_publication_evidence import confirmed_selected_rows
+
 ROOT = Path(".").resolve()
 EXPORT_DIR = ROOT / ".data" / "exports"
 BET_DIR = ROOT / ".data" / "bets"
@@ -377,10 +379,8 @@ def collect_text_rows() -> list[dict[str, Any]]:
     import_dir = ROOT / ".data" / "imports"
     if import_dir.exists():
         for path in import_dir.glob("*.txt"):
-            try:
+            with contextlib.suppress(Exception):
                 rows.extend(parse_telegram_text(path.read_text(encoding="utf-8", errors="replace"), str(path)))
-            except Exception:
-                pass
     return rows
 
 
@@ -405,17 +405,7 @@ def collect_publication_rows() -> list[dict[str, Any]]:
                 rows.append(row)
 
     fallback = load_json(EXPORT_DIR / "latest-controlled-fallback-report.json", {})
-    if isinstance(fallback, dict) and (fallback.get("published") or as_float(fallback.get("published_count")) > 0):
-        for item in iter_container_rows(fallback):
-            if item.get("ok") is False and not truthy(item.get("published")):
-                continue
-            row = dict(item)
-            row["telegram_sent"] = True
-            row["published"] = True
-            row.setdefault("published_at_utc", fallback.get("created_at") or fallback.get("created_at_utc") or datetime.now(UTC).isoformat())
-            row.setdefault("source", "controlled_fallback")
-            row.setdefault("ledger_source_file", "latest-controlled-fallback-report.json")
-            rows.append(row)
+    rows.extend(confirmed_selected_rows(fallback))
     rows.extend(collect_text_rows())
     return rows
 

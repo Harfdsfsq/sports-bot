@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import threading
 from datetime import UTC, datetime
@@ -75,7 +76,36 @@ def _actual_sources(provider_name: str, role: str, value: Any) -> list[str]:
 def _entry_source(provider_name: str, role: str, entry: Any) -> list[str]:
     if not isinstance(entry, dict):
         return []
-    return _actual_sources(provider_name, role, entry.get("data"))
+    value = entry.get("data")
+    # The call's provider name is not a receipt. A source-only context with
+    # empty payload or unnamed odds cannot constitute independent evidence.
+    if role == "context":
+        if not isinstance(value, dict) or not value.get("source"):
+            return []
+        payload = value.get("payload")
+        if not isinstance(payload, dict) or not payload:
+            return []
+    elif role == "odds":
+        if not isinstance(value, list):
+            return []
+        value = [
+            offer
+            for offer in value
+            if isinstance(offer, dict)
+            and offer.get("source")
+            and offer.get("bookmaker")
+            and isinstance(offer.get("price"), (int, float))
+            and not isinstance(offer["price"], bool)
+            and math.isfinite(offer["price"])
+            and offer["price"] > 1
+        ]
+        if not value:
+            return []
+    return [
+        source
+        for source in _actual_sources(provider_name, role, value)
+        if source not in {"sportlogic", "weather", "gnews", "newsapi"}
+    ]
 
 
 def _newest(left: dict[str, Any] | None, right: dict[str, Any]) -> dict[str, Any]:
@@ -113,13 +143,17 @@ def repair_state() -> dict[str, Any]:
                         actual = _entry_source(str(provider_name), role, entry)
                         if not actual:
                             removed += 1
+                            # Preserve old evidence separately for audit, but do
+                            # not keep it in the active independent source map.
+                            rejected = match_evidence.setdefault("unverified_source_entries", {})
+                            rejected.setdefault(role, {}).setdefault(str(provider_name), []).append(entry)
                             continue
                         for source in actual:
                             if canonical_source(provider_name) != source:
                                 moved += 1
                             normalized[source] = _newest(normalized.get(source), entry)
                 match_evidence[role] = normalized
-                sources = independent_sources(normalized.keys(), role=role)
+                sources = independent_sources(list(normalized), role=role)
                 if list(row.get(field) or []) != sources:
                     rebuilt += 1
                 row[field] = sources
@@ -161,10 +195,7 @@ def _record_provider_result(provider_name: str, method_name: str, data: Any, sta
                     item
                     for item in list(value or [])
                     if _normalize_actual_source(getattr(item, "source", None)) == source
-                    or (
-                        isinstance(item, dict)
-                        and _normalize_actual_source(item.get("source")) == source
-                    )
+                    or (isinstance(item, dict) and _normalize_actual_source(item.get("source")) == source)
                 ]
                 if selected:
                     grouped.setdefault(source, {})[str(match_key)] = selected
@@ -190,9 +221,7 @@ def _record_provider_result(provider_name: str, method_name: str, data: Any, sta
                 row[field] = independent_sources(list(row.get(field) or []) + [source], role=role)
                 row[f"last_{source}_{role}_observed_at_utc"] = now.isoformat()
                 compact = (
-                    ledger_module._compact_offers(value)
-                    if role == "odds"
-                    else ledger_module._compact_context(value)
+                    ledger_module._compact_offers(value) if role == "odds" else ledger_module._compact_context(value)
                 )
                 if compact:
                     evidence_rows.setdefault(match_key, {}).setdefault(role, {})[source] = {

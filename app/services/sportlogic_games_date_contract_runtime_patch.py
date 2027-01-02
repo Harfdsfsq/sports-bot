@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """SportLogic date-contract patch v9: limit-safe fixture loader.
 
 What we learned from diagnostics:
@@ -17,13 +15,15 @@ usable in a low-request mode after the limit resets:
   daily-limit circuit.
 """
 
+from __future__ import annotations
+
+import contextlib
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-UTC = timezone.utc
 ROOT = Path(__file__).resolve().parents[2]
 REPORT = ROOT / ".data" / "exports" / "latest-sportlogic-games-date-contract-patch.json"
 LOADER = ROOT / ".data" / "exports" / "latest-sportlogic-date-contract-fixture-loader.json"
@@ -71,9 +71,7 @@ def _daily_circuit_open() -> bool:
     if str(os.getenv("SPORTLOGIC_DAILY_CIRCUIT_OPEN") or "").lower() in {"1", "true", "yes", "on"}:
         return True
     report = _read_json(DAILY_REPORT)
-    if report.get("status") == "open" and report.get("date_utc") == datetime.now(UTC).date().isoformat():
-        return True
-    return False
+    return bool(report.get("status") == "open" and report.get("date_utc") == datetime.now(UTC).date().isoformat())
 
 
 def _params(self: Any, date_key: str) -> list[dict[str, Any]]:
@@ -181,10 +179,8 @@ async def _direct_load(self: Any, dates: list[str], scope: str) -> tuple[list[di
 
     stats["fixtures_fetched"] = len(fixtures)
     preview["sample_fixtures"] = fixtures[:3]
-    try:
+    with contextlib.suppress(Exception):
         self._fixture_cache = fixtures
-    except Exception:
-        pass
     _w(LOADER, {
         "created_at_utc": datetime.now(UTC).isoformat(),
         "status": "ok",
@@ -270,7 +266,7 @@ async def _fetch_matches_patched(self: Any):
             "match_key": getattr(x, "match_key", ""),
             "home_team": getattr(x, "home_team", ""),
             "away_team": getattr(x, "away_team", ""),
-            "commence_time": getattr(x, "commence_time", "").isoformat() if hasattr(getattr(x, "commence_time", None), "isoformat") else "",
+            "commence_time": x.commence_time.isoformat() if isinstance(getattr(x, "commence_time", None), datetime) else "",
         }
         for x in built[:8]
     ]
@@ -293,7 +289,10 @@ async def _fetch_matches_patched(self: Any):
 
 def install() -> None:
     global _INSTALLED, _ORIG_FETCH_MATCHES, _ORIG_LOAD
-    if _INSTALLED:
+    from app.providers.sportlogic_provider import SportLogicProvider
+
+    cls: Any = SportLogicProvider  # This legacy installer supports only the retired live interface.
+    if _INSTALLED or getattr(cls, "RETIRED", False) or not callable(getattr(cls, "_load_fixtures_for_matches", None)):
         return
     _INSTALLED = True
 
@@ -311,14 +310,13 @@ def install() -> None:
     os.environ.setdefault("SPORTLOGIC_TARGETED_GAME_DETAIL_LIMIT", "0")
 
     try:
-        from app.providers.sportlogic_provider import SportLogicProvider
-        SportLogicProvider._game_query_params = _params
-        _ORIG_FETCH_MATCHES = getattr(SportLogicProvider, "fetch_matches", None)
-        _ORIG_LOAD = getattr(SportLogicProvider, "_load_fixtures_for_matches", None)
-        SportLogicProvider.fetch_matches = _fetch_matches_patched
-        SportLogicProvider._load_fixtures_for_matches = _load_patched
-        SportLogicProvider._harizon_date_contract_patched = True
-        SportLogicProvider._harizon_date_contract_provider_loader_patched = True
+        cls._game_query_params = _params
+        _ORIG_FETCH_MATCHES = getattr(cls, "fetch_matches", None)
+        _ORIG_LOAD = getattr(cls, "_load_fixtures_for_matches", None)
+        cls.fetch_matches = _fetch_matches_patched
+        cls._load_fixtures_for_matches = _load_patched
+        cls._harizon_date_contract_patched = True
+        cls._harizon_date_contract_provider_loader_patched = True
         status, error = "installed", ""
     except Exception as exc:
         status, error = "install_failed", str(exc)[:300]

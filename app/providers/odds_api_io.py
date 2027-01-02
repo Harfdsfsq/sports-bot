@@ -1,21 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-UTC = timezone.utc
-from typing import Any
+from typing import Any, cast
 
 import httpx
-import hashlib
-
-from app.services.api_budget import BudgetedAsyncClient
-from app.services.market_period import is_full_match_market
 
 from app.config import Settings
-from app.schemas import Match, Offer
+from app.schemas import MarketFamily, Match, Offer
+from app.services.api_budget import BudgetedAsyncClient
+from app.services.market_period import is_full_match_market
 from app.utils import (
     is_simulated_or_esports_event,
     normalize_bookmaker_name,
@@ -254,7 +253,7 @@ class OddsApiIoProvider:
             for page in range(1, max_pages + 1):
                 if not self._request_budget_allows(stats, account_name=event_account_name):
                     break
-                params = {
+                params: dict[str, Any] = {
                     "apiKey": api_key,
                     "sport": "football",
                     "status": "pending,live",
@@ -442,6 +441,10 @@ class OddsApiIoProvider:
 
         registry_mapping = {}
         registry_missing = soccer_matches
+        daily = os.getenv("PUBLICATION_PROFILE") == "daily_quality"
+        attempted_keys: set[str] = set()
+        discovery_complete = False
+        diagnostics: dict[str, dict[str, Any]] = {}
         if os.getenv("PUBLICATION_PROFILE") == "daily_quality":
             registry_mapping, registry_missing = self._registry_mapping(soccer_matches)
 
@@ -466,7 +469,7 @@ class OddsApiIoProvider:
                 for page in range(1, max_pages + 1):
                     if not self._request_budget_allows(stats, account_name=str(event_account["name"])):
                         break
-                    params = {
+                    params: dict[str, Any] = {
                         "apiKey": api_key,
                         "sport": "football",
                         "status": "pending,live",
@@ -509,6 +512,7 @@ class OddsApiIoProvider:
                     if page == 1 and items:
                         preview["sample_events"] = items[:3]
                     if not items:
+                        discovery_complete = True
                         break
 
                     before = len(seen_event_ids)
@@ -524,8 +528,11 @@ class OddsApiIoProvider:
                     if len(seen_event_ids) == before:
                         break
                     if len(items) < page_limit:
+                        discovery_complete = True
                         break
             mapping: dict[str, dict[str, Any]] = dict(registry_mapping)
+            rejected_discovery: dict[str, list[int]] = defaultdict(list)
+            bound_by_id = {row["event"]["id"]: row["match"] for row in registry_mapping.values()}
             for raw_event in events:
                 event = self._parse_event(raw_event)
                 if event is None:
@@ -540,11 +547,32 @@ class OddsApiIoProvider:
                 if matched is None:
                     stats["unmatched_offer_events"] += 1
                     continue
+                if daily and self._discovery_identity_rejected(raw_event, matched, event["id"], bound_by_id):
+                    rejected_discovery[matched.match_key].append(event["id"])
+                    continue
                 existing = mapping.get(matched.match_key)
                 if existing is None or float(event.get("match_score") or 0.0) > float(existing["event"].get("match_score") or 0.0):
                     mapping[matched.match_key] = {"match": matched, "event": event}
 
             stats["events_matched"] = len(mapping)
+            if daily:
+                stats["discovery_identity_rejected_events"] = sum(len(ids) for ids in rejected_discovery.values())
+                diagnostics = {
+                    m.match_key: {"home": m.home_team, "away": m.away_team,
+                                  "event_id": (mapping.get(m.match_key) or {}).get("event", {}).get("id"),
+                                  "accounts": {}, "reason": "not_queried"}
+                    for m in soccer_matches
+                }
+                if discovery_complete:
+                    attempted_keys.update(m.match_key for m in registry_missing if m.match_key not in mapping)
+                for m in registry_missing:
+                    if m.match_key in rejected_discovery:
+                        diagnostics[m.match_key]["discovery_rejected_event_ids"] = sorted(set(rejected_discovery[m.match_key]))
+                    if m.match_key not in mapping:
+                        diagnostics[m.match_key]["reason"] = (
+                            "discovery_fixture_identity_mismatch" if m.match_key in rejected_discovery
+                            else "event_not_found" if discovery_complete else "discovery_incomplete"
+                        )
             for item in mapping.values():
                 quality = item["event"].get("match_quality")
                 if quality == "exact":
@@ -555,8 +583,20 @@ class OddsApiIoProvider:
                     stats["matched_fuzzy"] += 1
 
             matched_items = list(mapping.values())
-            matched_items.sort(key=lambda row: self._match_priority(row["match"], now))
-            matched_items = self._unique_event_targets(matched_items, stats)
+            if daily:
+                # Keep the registry's deadline and coverage priorities when
+                # mixing known IDs with freshly discovered events.
+                queue_order = {match.match_key: i for i, match in enumerate(soccer_matches)}
+                matched_items.sort(key=lambda row: queue_order[row["match"].match_key])
+            else:
+                matched_items.sort(key=lambda row: self._match_priority(row["match"], now))
+            matched_items = self._unique_event_targets(matched_items, stats, daily=daily)
+            if daily:
+                exact_ids = set(stats["exact_registry_duplicate_event_ids"])
+                exact_keys = {row["match"].match_key for row in matched_items if row.get("exact_registry_duplicate")}
+                for key, diagnostic in diagnostics.items():
+                    if diagnostic.get("event_id") in exact_ids and key not in exact_keys:
+                        diagnostic["reason"] = "shared_event_routed_to_exact_bound_card"
             max_fetch = max(1, int(getattr(self.settings, "max_matches_for_odds_fetch", 40) or 40))
             if len(matched_items) > max_fetch:
                 matched_items = matched_items[:max_fetch]
@@ -570,6 +610,8 @@ class OddsApiIoProvider:
                     continue
                 event_id_list = [int(item["event"]["id"]) for item in chunk]
                 for account in accounts:
+                    before_requests = stats["odds_requests"]
+                    before_errors = stats["response_errors"]
                     event_list = await self._fetch_odds_multi_chunk(
                         client,
                         str(account["api_key"]),
@@ -579,6 +621,21 @@ class OddsApiIoProvider:
                         account_name=str(account["name"]),
                         fallback_books=str(account.get("fallback_bookmakers") or ""),
                     )
+                    if daily:
+                        queried = stats["odds_requests"] > before_requests
+                        account_state = stats["accounts"][str(account["name"])]
+                        missing_ids = set(stats.get("missing_batch_event_ids", []))
+                        for item in chunk:
+                            key = item["match"].match_key
+                            missing = int(item["event"]["id"]) in missing_ids
+                            if queried or missing:
+                                attempted_keys.add(key)
+                            diagnostics[key]["accounts"][str(account["name"])] = {
+                                "bookmakers": account_state.get("effective_bookmakers") or account["bookmakers"],
+                                "result": "event_not_found" if missing else "request_error" if stats["response_errors"] > before_errors
+                                or account_state.get("auth_error") or account_state.get("plan_restriction")
+                                else "response_absent" if queried else "not_queried",
+                            }
                     if stats.get("rate_limited") and os.getenv('PUBLICATION_PROFILE') != 'daily_quality':
                         break
                     if len(preview["sample_odds"]) < 2 and event_list:
@@ -588,7 +645,28 @@ class OddsApiIoProvider:
                         row = next((item for item in chunk if int(item["event"]["id"]) == event_id), None)
                         if row is None:
                             continue
+                        if daily:
+                            from app.services.odds_line_audit import quote_identity_reason
+
+                            account_result = diagnostics[row["match"].match_key]["accounts"][str(account["name"])]
+                            account_result["returned_fixture"] = {
+                                k: event_payload.get(k) for k in ("id", "home", "away", "date", "status", "league", "homeId", "awayId")
+                            }
+                            reason = quote_identity_reason(event_payload, row["match"], event_id)
+                            if not reason and row.get("exact_registry_duplicate") and not self._exact_bound_fixture(
+                                event_payload, row["match"], event_id
+                            ):
+                                reason = "fixture_identity_mismatch"
+                            if reason:
+                                account_result["result"] = reason
+                                continue
                         parsed = self._parse_event_odds(event_payload, row["match"])
+                        if daily:
+                            account_result.update(
+                                result="quotes" if parsed else "no_supported_full_match_markets" if event_payload.get("bookmakers") else "empty_bookmakers",
+                                returned_bookmakers=list(event_payload.get("bookmakers") or {}),
+                                parsed_offers=len(parsed),
+                            )
                         if not parsed:
                             continue
                         for offer in parsed:
@@ -636,6 +714,33 @@ class OddsApiIoProvider:
                 for flag in ('auth_error', 'plan_restriction', 'rate_limited'):
                     stats['any_account_' + flag] = any(row.get(flag) for row in account_rows)
                     stats[flag] = bool(account_rows) and all(row.get(flag) for row in account_rows)
+                for key, diagnostic in diagnostics.items():
+                    results = [r["result"] for r in diagnostic["accounts"].values()]
+                    if key in result_offers:
+                        diagnostic["reason"] = "quotes_collected"
+                    elif results:
+                        diagnostic["reason"] = (
+                            "event_not_found"
+                            if all(r == "event_not_found" for r in results)
+                            else "no_quotes_from_selected_books"
+                            if all(r in {"response_absent", "empty_bookmakers"} for r in results)
+                            else "no_supported_full_match_markets"
+                            if all(r == "no_supported_full_match_markets" for r in results)
+                            else "incomplete_or_rejected_response"
+                        )
+                from app.services.odds_line_audit import audit_empty_lines
+
+                try:
+                    await audit_empty_lines(self, client, accounts, mapping, diagnostics, stats)
+                except (OSError, ValueError, TypeError, KeyError):
+                    stats.setdefault("line_availability_audit", {})["status"] = "audit_cache_error"
+                stats["attempted_match_keys"] = sorted(attempted_keys)
+                stats["line_gap_reasons"] = {
+                    reason: sum(d["reason"] == reason for d in diagnostics.values())
+                    for reason in sorted({d["reason"] for d in diagnostics.values()})
+                }
+                preview["line_diagnostics"] = diagnostics
+                stats["line_diagnostics"] = diagnostics
             self._write_offer_snapshot(soccer_matches, result_offers, stats)
             return result_offers, stats, preview
 
@@ -748,13 +853,13 @@ class OddsApiIoProvider:
                     by_match[match_key]["best_same_side_books"] = max(int(by_match[match_key].get("best_same_side_books") or 0), len({b for b in books if b}))
             flat_by_match = []
             for item in by_match.values():
-                books = sorted({b for b in item.pop("books", set()) if b})
-                item["books"] = books
-                item["books_count"] = len(books)
+                sorted_books = sorted({b for b in item.pop("books", set()) if b})
+                item["books"] = sorted_books
+                item["books_count"] = len(sorted_books)
                 flat_by_match.append(item)
             payload = {
                 "status": "ok",
-                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                "created_at_utc": datetime.now(UTC).isoformat(),
                 "provider": "odds_api_io",
                 "policy": "direct_provider_parsed_offer_snapshot_for_bookmaker_quorum_backfill",
                 "rows_count": len(rows),
@@ -806,6 +911,8 @@ class OddsApiIoProvider:
         account_name: str = "account1",
         fallback_books: str = "",
     ) -> list[dict[str, Any]]:
+        missing_ids = set(stats.get("missing_batch_event_ids", []))
+        event_ids = [event_id for event_id in event_ids if event_id not in missing_ids]
         if not event_ids:
             return []
         default_books = list(
@@ -889,6 +996,22 @@ class OddsApiIoProvider:
                 account_stats["rate_limited"] = True
                 stats["rate_limited"] = True
                 return []
+            if response.status_code == 400 and os.getenv("PUBLICATION_PROFILE") == "daily_quality":
+                payload = self._safe_json(response)
+                message = payload.get("error") if isinstance(payload, dict) else None
+                missing = re.fullmatch(r"One or more eventIds not found:\s*(\d+(?:\s*,\s*\d+)*)\s*", str(message))
+                if missing:
+                    invalid = {int(value.strip()) for value in missing[1].split(",")}
+                    if invalid <= set(event_ids):
+                        missing_ids.update(invalid)
+                        stats["missing_batch_event_ids"] = sorted(missing_ids)
+                        stats["missing_batch_responses"] = stats.get("missing_batch_responses", 0) + 1
+                        event_ids = [event_id for event_id in event_ids if event_id not in invalid]
+                        if event_ids and attempts < 2:
+                            stats["missing_batch_retries"] = stats.get("missing_batch_retries", 0) + 1
+                            continue
+                        if not event_ids:
+                            return []
             if response.status_code == 200:
                 payload = self._safe_json(response)
                 if payload is None:
@@ -902,7 +1025,11 @@ class OddsApiIoProvider:
                     account_stats["entitlement_fallback_used"] = True
                     account_stats["plan_restriction_recovered"] = True
                     stats["plan_restriction_recovered"] = True
-                return [item for item in payload if isinstance(item, dict)] if isinstance(payload, list) else []
+                if not isinstance(payload, list):
+                    stats["response_errors"] += 1
+                    account_stats["response_errors"] = int(account_stats.get("response_errors") or 0) + 1
+                    return []
+                return [item for item in payload if isinstance(item, dict)]
             if response.status_code >= 500 and len(event_ids) > 1:
                 mid = max(1, len(event_ids) // 2)
                 left = await self._fetch_odds_multi_chunk(
@@ -1021,10 +1148,7 @@ class OddsApiIoProvider:
 
     @staticmethod
     def _split_bookmakers(value: str | list[str] | tuple[str, ...]) -> list[str]:
-        if isinstance(value, (list, tuple)):
-            raw_items = value
-        else:
-            raw_items = str(value or "").split(",")
+        raw_items = value if isinstance(value, (list, tuple)) else str(value or "").split(",")
         return [str(item or "").strip() for item in raw_items if str(item or "").strip()]
 
     def _bookmakers_param_from_values(
@@ -1195,7 +1319,62 @@ class OddsApiIoProvider:
         }
 
     @staticmethod
-    def _unique_event_targets(items, stats):
+    def _discovery_identity_rejected(raw, match, event_id, bound_by_id):
+        """Do not spend a quote request on a known contradictory discovery.
+
+        A pending discovery with fixture metadata must meet the existing quote
+        identity guard. Keep the exact-bound collision route available when
+        the same discovery independently verifies an already bound card.
+        Incomplete discovery status is not a negative identity receipt.
+        """
+        from app.services.odds_line_audit import quote_identity_reason
+
+        if quote_identity_reason(raw, match, event_id) != "fixture_identity_mismatch":
+            return False
+        bound = bound_by_id.get(event_id)
+        return bound is None or not OddsApiIoProvider._exact_bound_fixture(raw, bound, event_id)
+
+    @staticmethod
+    def _exact_bound_fixture(raw, match, event_id):
+        """Check exact ordered names, competition, kickoff and the bound ID."""
+        from app.services.daily_match_registry import parse_time
+        from app.services.odds_line_audit import quote_identity_reason
+
+        kickoff = parse_time(raw.get("date"))
+        league = raw.get("league")
+        league_name = league.get("name") if isinstance(league, dict) else None
+        source_ids = match.metadata.get("provider_source_ids") or match.metadata.get("day_inventory_source_ids") or {}
+        return bool(
+            isinstance(league_name, str) and league_name.strip() and kickoff
+            and isinstance(source_ids, dict)
+            and str(source_ids.get("odds_api_io")) == str(event_id)
+            and match.commence_time == kickoff
+            and match.home_team == raw.get("home")
+            and match.away_team == raw.get("away")
+            and match.league_name == league_name
+            and quote_identity_reason(raw, match, event_id) is None
+        )
+
+    @staticmethod
+    def _exact_registry_duplicate_target(rows):
+        """Prefer a unique, already bound card when discovery confirms it.
+
+        A discovery timestamp alone cannot favor a fuzzy, unbound card over
+        the exact provider fixture. No identity is transferred to other cards;
+        the actual batch quote must independently pass the exact same check.
+        """
+        raw_events = [row["event"]["raw"] for row in rows if isinstance(row["event"].get("raw"), dict)]
+        if len(raw_events) != 1:
+            return None
+        event_id = rows[0]["event"]["id"]
+        candidates = [
+            row for row in rows
+            if OddsApiIoProvider._exact_bound_fixture(raw_events[0], row["match"], event_id)
+        ]
+        return {**candidates[0], "exact_registry_duplicate": True} if len(candidates) == 1 else None
+
+    @staticmethod
+    def _unique_event_targets(items, stats, *, daily=False):
         """One request target per event; disputed identities receive no quotes."""
         from app.services.fixture_identity import same_team_identity
         groups = defaultdict(list)
@@ -1204,10 +1383,18 @@ class OddsApiIoProvider:
         unique = []
         stats['duplicate_event_targets_removed'] = len(items) - len(groups)
         stats['conflicting_event_targets'] = 0
+        if daily:
+            stats['exact_registry_duplicate_event_ids'] = []
         for rows in groups.values():
             if len(rows) == 1:
                 unique.append(rows[0])
                 continue
+            if daily:
+                exact_bound = OddsApiIoProvider._exact_registry_duplicate_target(rows)
+                if exact_bound is not None:
+                    unique.append(exact_bound)
+                    stats["exact_registry_duplicate_event_ids"].append(int(exact_bound["event"]["id"]))
+                    continue
             # Discovery may resolve an obsolete registry kickoff. Prefer the
             # actual event timestamp, never the fixture nearest the current run.
             exact_time = [row for row in rows if row['event'].get('commence_time') == row['match'].commence_time]
@@ -1227,7 +1414,7 @@ class OddsApiIoProvider:
     @staticmethod
     def _registry_mapping(matches: list[Match]):
         """Route already verified registry IDs straight to the odds batch endpoint."""
-        ids = {}
+        ids: dict[int, list[Match]] = {}
         for match in matches:
             source_ids = match.metadata.get("provider_source_ids") or match.metadata.get("day_inventory_source_ids") or {}
             value = source_ids.get("odds_api_io")
@@ -1285,7 +1472,7 @@ class OddsApiIoProvider:
     def _parse_event_odds(self, payload: dict[str, Any], match: Match) -> list[Offer]:
         bookmakers = payload.get("bookmakers")
         offers: list[Offer] = []
-        seen: set[tuple[str, str, str, float | None]] = set()
+        seen: set[tuple[str, str, str, float | None, str | None]] = set()
         fetched_at = datetime.now(UTC).isoformat()
         market_changed_at = None
 
@@ -1320,7 +1507,7 @@ class OddsApiIoProvider:
                 Offer(
                     source="odds_api_io",
                     bookmaker=book,
-                    family=family,
+                    family=cast(MarketFamily, family),
                     selection=selection,
                     price=price,
                     point=point_value,
@@ -1517,7 +1704,7 @@ class OddsApiIoProvider:
                             add_offer(bookmaker_name, family, selection, price_value, point, market_key, team_side=inferred_side)
 
         if isinstance(bookmakers, dict):
-            iterator = bookmakers.items()
+            iterator = list(bookmakers.items())
         elif isinstance(bookmakers, list):
             iterator = []
             for item in bookmakers:
@@ -1581,9 +1768,7 @@ class OddsApiIoProvider:
             'correct score', 'alternative', 'alternate', 'alt ', 'race to', 'odd/even',
             'clean sheet', 'win to nil', 'to qualify', 'penalty', 'minute', 'asian corners',
         )
-        if any(term in key for term in banned_terms):
-            return False
-        return True
+        return not any(term in key for term in banned_terms)
 
     @staticmethod
     def _family_for_market(market_key: str) -> str | None:

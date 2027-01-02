@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Disabled SportLogic provider shim.
 
 Recent production reports show SportLogic consuming 30 requests per run while
@@ -8,10 +6,13 @@ provider as an inert adapter so the rest of the pipeline can run without wasting
 quota or producing noisy diagnostics.
 """
 
+from __future__ import annotations
+
 from typing import Any
 
 
 class SportLogicProvider:
+    RETIRED = True  # Legacy runtime installers must not replace this inert adapter.
     BASE_URL = "https://api.sportlogic.io/api/v1"
     MAX_DAILY = 500
 

@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Targeted enrichment queue for HARIZON runtime.
 
 This module is intentionally API-free: it only ranks matches and caps provider
@@ -13,15 +11,16 @@ otherwise provider shortlists miss the very matches that are waiting for second
 line snapshots.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-UTC = timezone.utc
 ROOT = Path(".").resolve()
 EXPORT_DIR = ROOT / ".data" / "exports"
 DAY_INV_DIR = ROOT / ".data" / "day_inventory"
@@ -241,7 +240,7 @@ def load_inventory_rows() -> list[dict[str, Any]]:
 
 def _list_from_any(value: Any) -> list[str]:
     if isinstance(value, dict):
-        return [str(k).strip() for k in value.keys() if str(k).strip()]
+        return [str(k).strip() for k in value if str(k).strip()]
     if isinstance(value, (list, tuple, set)):
         return [str(x).strip() for x in value if str(x).strip()]
     if isinstance(value, str) and value.strip():
@@ -417,8 +416,8 @@ def load_waiting_line_movement_keys() -> set[str]:
         "artifacts/run-bot/latest-day-inventory-coverage-truth.json",
     ):
         payload = load_json_any(path, {})
-        rows = payload.get("rows") if isinstance(payload, dict) and isinstance(payload.get("rows"), list) else []
-        for row in rows:
+        truth_rows = payload.get("rows") if isinstance(payload, dict) and isinstance(payload.get("rows"), list) else []
+        for row in truth_rows:
             if not isinstance(row, dict):
                 continue
             if _row_date(row) and _row_date(row) != current_date:
@@ -448,7 +447,10 @@ def load_waiting_line_movement_keys() -> set[str]:
             continue
         if _row_date(row) and _row_date(row) != current_date:
             continue
-        status = str(row.get("status") or row.get("publication_lifecycle_status") or "").lower()
+        movement = _line_movement_status(row)
+        if movement and (_movement_confirmed(row) or _movement_declined(row)):
+            continue
+        status = movement or str(row.get("status") or row.get("publication_lifecycle_status") or "").lower()
         reasons = " ".join(str(x).lower() for x in row.get("reasons") or row.get("reject_reasons") or [])
         waiting_like = (
             "await" in status or "waiting" in status or "line" in status or "movement" in status or
@@ -465,9 +467,9 @@ def load_context_counts() -> dict[str, int]:
     # First use the current day inventory.  This exists before targeted provider
     # shortlists are computed; latest-context-source-index is often post-run only.
     for row in load_inventory_rows():
-        sources = _row_context_sources(row)
+        inventory_sources = _row_context_sources(row)
         for key in row_key_variants(row):
-            counts[key] = max(counts.get(key, 0), len(sources))
+            counts[key] = max(counts.get(key, 0), len(inventory_sources))
 
     for path in (".data/exports/latest-context-source-index.json", ".data/provider_cache/context-source-index/latest.json"):
         payload = load_json_any(path, {})

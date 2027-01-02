@@ -14,6 +14,7 @@ def _row(i: int) -> dict:
         "home_team": f"Home {i}",
         "away_team": f"Away {i}",
         "league_name": "Test League",
+        "source_ids": {"sstats": str(i + 1)},
         "kickoff_utc": "2026-05-31T20:00:00+00:00",
     }
 
@@ -39,20 +40,24 @@ def test_runtime_scope_repairs_tiny_frozen_roster(monkeypatch, tmp_path):
     assert len(repaired["matches"]) == 300
 
 
-def test_coverage_truth_repairs_tiny_frozen_roster(monkeypatch, tmp_path):
+def test_coverage_truth_reports_dated_roster_without_mutating_frozen_snapshot(monkeypatch, tmp_path):
     day = tmp_path / "day_inventory"
     out = tmp_path / "exports"
     day.mkdir()
     out.mkdir()
     monkeypatch.setattr(truth, "DAY_INV_DIR", day)
-    monkeypatch.setattr(truth, "EXPORT_DIR", out)
-    monkeypatch.setattr(truth, "FROZEN_ROSTER_EXPORT_PATH", out / "latest-day-inventory-frozen-roster.json")
+    monkeypatch.setattr(truth, "OUT_JSON", out / "truth.json")
+    monkeypatch.setattr(truth, "OUT_CSV", out / "truth.csv")
+    monkeypatch.setattr(truth, "SUMMARY_PATH", out / "summary.json")
+    monkeypatch.setenv("DAY_INVENTORY_TARGET_DATE", "2026-05-31")
     rows = [_row(i) for i in range(300)]
     inv = {"date_local": "2026-05-31", "matches": rows}
-    (day / "frozen_inventory_roster_2026-05-31.json").write_text(json.dumps({"date_local": "2026-05-31", "matches": rows[:3]}), encoding="utf-8")
-
-    repaired, report = truth.apply_frozen_roster(inv, "2026-05-31", "2026-05-31T12:00:00+00:00")
-
-    assert len(repaired["matches"]) == 300
-    assert report["repaired"] is True
-    assert str(report["repair_reason"]).startswith("repair_tiny_existing_roster")
+    (day / "2026-05-31.json").write_text(json.dumps(inv))
+    frozen = day / "frozen_inventory_roster_2026-05-31.json"
+    old = {"date_local": "2026-05-31", "matches": rows[:3]}
+    frozen.write_text(json.dumps(old))
+    assert truth.main() == 0
+    report = json.loads((out / "truth.json").read_text())
+    assert report["counts"]["matches_total"] == 300
+    assert json.loads(frozen.read_text()) == old
+    assert json.loads((day / "2026-05-31.json").read_text()) == inv

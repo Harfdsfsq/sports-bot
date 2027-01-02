@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """HARIZON Telegram run report v5/v6 normalized standalone.
 
 This is the single factual Telegram report. It builds one normalized payload from
@@ -7,24 +5,27 @@ fresh run artifacts and renders all sections from that payload, so Telegram
 numbers do not contradict each other.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib import parse, request
 
-UTC = timezone.utc
-
 try:
     from app.services.publication_lifecycle import is_sent_pick_row
 except Exception:
+
     def is_sent_pick_row(row: Any) -> bool:
         if not isinstance(row, dict):
             return False
         return str(row.get("telegram_sent") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 EXPORT_DIR = Path(".data/exports")
 DEBUG_PATH = Path(".logs/debug-last-run.json")
 OUT_TXT = EXPORT_DIR / "latest-harizon-telegram-run-report.txt"
@@ -33,13 +34,36 @@ OUT_V5_JSON = EXPORT_DIR / "latest-harizon-telegram-run-report-v5.json"
 OUT_V5_TXT = EXPORT_DIR / "latest-harizon-telegram-run-report-v5.txt"
 
 
-
 LOW_QUALITY_SAMPLE_PATTERNS = [
-    r"\bunknown\b", r"\bu[- ]?17\b", r"\bu[- ]?18\b", r"\bu[- ]?19\b", r"\bu[- ]?20\b", r"\bu[- ]?21\b", r"\bu[- ]?23\b",
-    r"\bunder[- ]?17\b", r"\bunder[- ]?18\b", r"\bunder[- ]?19\b", r"\bunder[- ]?20\b", r"\bunder[- ]?21\b", r"\bunder[- ]?23\b",
-    r"\breserves?\b", r"\byouth\b", r"\bacademy\b", r"\bdevelopment\b", r"\bwomen(?:s)?\b", r"\bamateur\b", r"\bregional\b",
-    r"\brussia\s*-?\s*2\.?\s*liga\b", r"\bvtoraya\s+liga\b", r"\bsecond\s+league\b", r"\bthird\s+league\b",
-    r"\bii\b", r"\biii\b", r"\b2nd\b", r"\bsecond team\b", r"\bb team\b",
+    r"\bunknown\b",
+    r"\bu[- ]?17\b",
+    r"\bu[- ]?18\b",
+    r"\bu[- ]?19\b",
+    r"\bu[- ]?20\b",
+    r"\bu[- ]?21\b",
+    r"\bu[- ]?23\b",
+    r"\bunder[- ]?17\b",
+    r"\bunder[- ]?18\b",
+    r"\bunder[- ]?19\b",
+    r"\bunder[- ]?20\b",
+    r"\bunder[- ]?21\b",
+    r"\bunder[- ]?23\b",
+    r"\breserves?\b",
+    r"\byouth\b",
+    r"\bacademy\b",
+    r"\bdevelopment\b",
+    r"\bwomen(?:s)?\b",
+    r"\bamateur\b",
+    r"\bregional\b",
+    r"\brussia\s*-?\s*2\.?\s*liga\b",
+    r"\bvtoraya\s+liga\b",
+    r"\bsecond\s+league\b",
+    r"\bthird\s+league\b",
+    r"\bii\b",
+    r"\biii\b",
+    r"\b2nd\b",
+    r"\bsecond team\b",
+    r"\bb team\b",
 ]
 
 
@@ -47,23 +71,27 @@ def is_low_quality_team_name(name: Any) -> bool:
     text = str(name or "").strip().lower()
     if not text:
         return False
-    if re.search(r"\b(?:u[- ]?17|u[- ]?18|u[- ]?19|u[- ]?20|u[- ]?21|u[- ]?23|under[- ]?17|under[- ]?18|under[- ]?19|under[- ]?20|under[- ]?21|under[- ]?23|reserves?|youth|academy|development|women(?:s)?|2nd|second team|b team)\b", text):
+    if re.search(
+        r"\b(?:u[- ]?17|u[- ]?18|u[- ]?19|u[- ]?20|u[- ]?21|u[- ]?23|under[- ]?17|under[- ]?18|under[- ]?19|under[- ]?20|under[- ]?21|under[- ]?23|reserves?|youth|academy|development|women(?:s)?|2nd|second team|b team)\b",
+        text,
+    ):
         return True
-    if re.search(r"(?:^|[\s\-_.])(?:2|ii|iii)$", text):
-        return True
-    return False
-
+    return bool(re.search(r"(?:^|[\s\-_.])(?:2|ii|iii)$", text))
 
 
 def is_low_quality_sample(row: Any) -> bool:
     if not isinstance(row, dict):
         return False
-    haystack = " ".join([
-        str(row.get("league_name") or row.get("league") or ""),
-        str(row.get("home_team") or row.get("home") or ""),
-        str(row.get("away_team") or row.get("away") or ""),
-    ]).lower()
-    if is_low_quality_team_name(row.get("home_team") or row.get("home")) or is_low_quality_team_name(row.get("away_team") or row.get("away")):
+    haystack = " ".join(
+        [
+            str(row.get("league_name") or row.get("league") or ""),
+            str(row.get("home_team") or row.get("home") or ""),
+            str(row.get("away_team") or row.get("away") or ""),
+        ]
+    ).lower()
+    if is_low_quality_team_name(row.get("home_team") or row.get("home")) or is_low_quality_team_name(
+        row.get("away_team") or row.get("away")
+    ):
         return True
     return any(re.search(pattern, haystack) for pattern in LOW_QUALITY_SAMPLE_PATTERNS)
 
@@ -73,6 +101,7 @@ def clean_top_priority_samples(rows: Any, limit: int = 6) -> list[dict[str, Any]
         return []
     cleaned = [row for row in rows if isinstance(row, dict) and not is_low_quality_sample(row)]
     return cleaned[:limit]
+
 
 def load_json(path: str | Path, default: Any = None) -> Any:
     try:
@@ -120,28 +149,15 @@ def sent_count_from_rows(rows: Any) -> int:
 
 
 def fallback_sent_count(fallback: dict[str, Any]) -> int:
-    """Return only Telegram-confirmed fallback sends.
+    """Count distinct forecast receipts, not selected rows or generic messages."""
+    from app.services.legacy_fallback_publication_evidence import confirmed_selected_rows
 
-    A fallback report can legitimately say skipped_existing_pick after the main
-    pipeline has already published a pick.  That status must never be counted
-    as a new fallback publication and must not become the final top reason.
-    """
-    if not isinstance(fallback, dict) or not bool(fallback.get("published")):
-        return 0
-    status = str(fallback.get("status") or "").strip().lower()
-    if status.startswith("skipped"):
-        return 0
-    explicit = first_positive(
-        fallback.get("telegram_messages_sent"),
-        fallback.get("telegram_sent_count"),
-        fallback.get("published_to_telegram"),
-        fallback.get("selected_count"),
+    return len(
+        {
+            (row["match_key"], row["family"], row["selection"], str(row.get("point")))
+            for row in confirmed_selected_rows(fallback)
+        }
     )
-    if explicit > 0:
-        return explicit
-    if truthy(fallback.get("telegram_sent")) or truthy(fallback.get("sent")):
-        return 1
-    return 0
 
 
 def main_pipeline_sent_count(
@@ -153,10 +169,9 @@ def main_pipeline_sent_count(
 ) -> tuple[int, dict[str, Any]]:
     """Return fresh main-pipeline Telegram sends for this run only."""
     summary_has_publication_counters = any(
-        key in summary
-        for key in ("published_to_telegram", "telegram_picks_sent", "telegram_messages_sent", "published")
+        key in summary for key in ("published_to_telegram", "telegram_picks_sent", "published")
     )
-    diagnostics = {
+    diagnostics: dict[str, Any] = {
         "summary_has_publication_counters": summary_has_publication_counters,
         "sent_picks_count": int(sent_picks_count or 0),
         "sent_pending_count": int(sent_pending_count or 0),
@@ -171,7 +186,6 @@ def main_pipeline_sent_count(
         count = max(
             as_int(summary.get("published_to_telegram"), 0),
             as_int(summary.get("telegram_picks_sent"), 0),
-            as_int(summary.get("telegram_messages_sent"), 0),
             as_int(summary.get("published"), 0),
         )
         if count > 0 and (no_fresh_run_publication_possible or (publishable <= 0 and sent_picks_count <= 0)):
@@ -365,7 +379,9 @@ def source_stats(data: dict[str, Any]) -> dict[str, Any]:
         bzz["secondary_offers_added"] = as_int(signal.get("bzzoiro_secondary_offers_added"))
         bzz["metric_contexts_enhanced"] = as_int(signal.get("metric_contexts_enhanced"))
         bzz["secondary_offer_matches"] = as_int(first_dict(secondary.get("offer_sources_match_counts")).get("bzzoiro"))
-        bzz["combo_with_odds_api_io"] = as_int(first_dict(secondary.get("offer_source_combinations")).get("bzzoiro+odds_api_io"))
+        bzz["combo_with_odds_api_io"] = as_int(
+            first_dict(secondary.get("offer_source_combinations")).get("bzzoiro+odds_api_io")
+        )
         normalized["bzzoiro"] = bzz
     if secondary:
         normalized["secondary_matching"] = {
@@ -387,9 +403,7 @@ def provider_plan_restricted(row: dict[str, Any]) -> bool:
         return True
     accounts = row.get("accounts")
     if isinstance(accounts, dict) and any(
-        bool(account.get("plan_restriction"))
-        for account in accounts.values()
-        if isinstance(account, dict)
+        bool(account.get("plan_restriction")) for account in accounts.values() if isinstance(account, dict)
     ):
         return True
     if bool(row.get("plan_restriction_recovered")):
@@ -436,21 +450,27 @@ def provider_auth_failed(row: dict[str, Any]) -> bool:
                 statuses.extend(as_int(item) for item in value)
     if any(status == 401 for status in statuses):
         return True
-    if any(status == 403 for status in statuses) and not bool(
-        row.get("plan_restriction_recovered")
-    ):
+    if any(status == 403 for status in statuses) and not bool(row.get("plan_restriction_recovered")):
         return True
     preview = str(row.get("last_body_preview") or "").lower()
     return "valid apikey" in preview or "api key" in preview and "invalid" in preview
 
 
 def build_payload() -> dict[str, Any]:
+    from scripts.harizon_report_runtime_repairs import _time, scoped_read
+
     data = artifacts()
     debug = first_dict(data.get("debug"))
     summary = first_dict(debug.get("summary"))
+    scope = {
+        "created_at_utc": datetime.now(UTC).isoformat(),
+        "started_at_utc": summary.get("started_time_utc") or summary.get("started_at_utc"),
+        "github_run_id": summary.get("github_run_id"),
+        "github_run_attempt": summary.get("github_run_attempt"),
+    }
     day_summary = first_dict(data.get("day_inventory_summary"))
     day_counts = first_dict(day_summary.get("counts"))
-    fallback = first_dict(data.get("fallback"))
+    fallback = scoped_read(EXPORT_DIR, "latest-controlled-fallback-report.json", scope) or {}
     rescue = first_dict(data.get("rescue"))
     rescue_counts = first_dict(rescue.get("counts"))
     refresh = first_dict(data.get("refresh"))
@@ -471,11 +491,36 @@ def build_payload() -> dict[str, Any]:
     pending = data.get("pending") if isinstance(data.get("pending"), list) else []
     evaluated = fallback.get("evaluated") if isinstance(fallback.get("evaluated"), list) else []
 
-    raw_candidates = first_positive(summary.get("candidates_raw"), rescue_counts.get("candidates_before_quality"), pool_counts.get("debug_candidates_before_quality"))
-    candidates_before_quality = first_positive(summary.get("candidates_before_quality"), rescue_counts.get("candidates_before_quality"), pool_counts.get("debug_candidates_before_quality"), raw_candidates)
-    publishable = first_positive(summary.get("publishable_candidates"), rescue_counts.get("publishable_candidates"), windowed_filter.get("kept"))
-    sent_picks = [x for x in picks if is_sent_pick_row(x)]
-    sent_pending = [x for x in pending if is_sent_pick_row(x)]
+    raw_candidates = first_positive(
+        summary.get("candidates_raw"),
+        rescue_counts.get("candidates_before_quality"),
+        pool_counts.get("debug_candidates_before_quality"),
+    )
+    candidates_before_quality = first_positive(
+        summary.get("candidates_before_quality"),
+        rescue_counts.get("candidates_before_quality"),
+        pool_counts.get("debug_candidates_before_quality"),
+        raw_candidates,
+    )
+    publishable = first_positive(
+        summary.get("publishable_candidates"), rescue_counts.get("publishable_candidates"), windowed_filter.get("kept")
+    )
+    start = _time(scope["started_at_utc"])
+    cutoff = _time(scope["created_at_utc"])
+
+    def current_sent(row: Any) -> bool:
+        if not isinstance(row, dict) or not is_sent_pick_row(row) or start is None or cutoff is None:
+            return False
+        stamp = _time(
+            row.get("telegram_sent_at_utc")
+            or row.get("telegram_sent_at")
+            or row.get("sent_at_utc")
+            or row.get("sent_at")
+        )
+        return stamp is not None and start <= stamp <= cutoff
+
+    sent_picks = [x for x in picks if current_sent(x)]
+    sent_pending = [x for x in pending if current_sent(x)]
     main_pipeline_published_count, publication_counter_diagnostics = main_pipeline_sent_count(
         summary=summary,
         publishable=publishable,
@@ -492,17 +537,32 @@ def build_payload() -> dict[str, Any]:
     published_count = as_int(publish_status.get("published_count"), 0)
 
     day_inventory_total = first_positive(
-        day_counts.get("matches_total"), day_counts.get("matches_total_high_watermark"),
-        day_summary.get("day_inventory_total"), day_summary.get("matches_total"),
-        summary.get("day_inventory_total"), summary.get("day_inventory_matches"), summary.get("inventory_total"), summary.get("matches_total"),
-        refresh.get("active_matches"), refresh.get("day_inventory_total"), refresh.get("matches_total"),
-        priority.get("active_matches"), priority.get("day_inventory_total"), priority.get("matches_total"),
+        day_counts.get("matches_total"),
+        day_counts.get("matches_total_high_watermark"),
+        day_summary.get("day_inventory_total"),
+        day_summary.get("matches_total"),
+        summary.get("day_inventory_total"),
+        summary.get("day_inventory_matches"),
+        summary.get("inventory_total"),
+        summary.get("matches_total"),
+        refresh.get("active_matches"),
+        refresh.get("day_inventory_total"),
+        refresh.get("matches_total"),
+        priority.get("active_matches"),
+        priority.get("day_inventory_total"),
+        priority.get("matches_total"),
         summary.get("matches_seen"),
     )
     ready_for_model = first_positive(
-        day_counts.get("matches_ready_for_model"), day_summary.get("matches_ready_for_model"),
-        summary.get("ready_for_model"), summary.get("matches_ready_for_model"), summary.get("ready_for_model_count"),
-        summary.get("model_matches"), summary.get("model_debug_matches"), candidates_before_quality, raw_candidates,
+        day_counts.get("matches_ready_for_model"),
+        day_summary.get("matches_ready_for_model"),
+        summary.get("ready_for_model"),
+        summary.get("matches_ready_for_model"),
+        summary.get("ready_for_model_count"),
+        summary.get("model_matches"),
+        summary.get("model_debug_matches"),
+        candidates_before_quality,
+        raw_candidates,
     )
     day_with_odds = first_positive(day_counts.get("matches_with_odds"), day_summary.get("matches_with_odds"))
     day_with_context = first_positive(day_counts.get("matches_with_context"), day_summary.get("matches_with_context"))
@@ -516,7 +576,12 @@ def build_payload() -> dict[str, Any]:
         metrics = first_dict(row.get("metrics"))
         for reason in metrics.get("quality_reasons") or []:
             reasons["quality_" + str(reason)] += 1
-    for src in (debug.get("rejections"), fallback.get("reason_counts"), fallback.get("reject_reasons"), fallback.get("top_reject_reasons")):
+    for src in (
+        debug.get("rejections"),
+        fallback.get("reason_counts"),
+        fallback.get("reject_reasons"),
+        fallback.get("top_reject_reasons"),
+    ):
         if isinstance(src, dict):
             for key, value in src.items():
                 reasons[str(key)] += as_int(value)
@@ -533,7 +598,7 @@ def build_payload() -> dict[str, Any]:
     if bool(publication_counter_diagnostics.get("counter_inconsistent")):
         reasons["publication_counter_inconsistent"] += 1
 
-    coverage = {
+    coverage: dict[str, Any] = {
         "matches_seen": as_int(summary.get("matches_seen")),
         "day_inventory_total": day_inventory_total,
         "matches_with_offers": as_int(summary.get("matches_with_offers")),
@@ -550,7 +615,9 @@ def build_payload() -> dict[str, Any]:
     funnel = {
         "raw_candidates": raw_candidates,
         "candidates_before_quality": candidates_before_quality,
-        "passed_candidates": first_positive(rescue_counts.get("passed_candidates"), summary.get("candidates_raw"), raw_candidates),
+        "passed_candidates": first_positive(
+            rescue_counts.get("passed_candidates"), summary.get("candidates_raw"), raw_candidates
+        ),
         "publishable_candidates": publishable,
         "published_count": published_count,
         "main_pipeline_published_count": main_pipeline_published_count,
@@ -570,12 +637,56 @@ def build_payload() -> dict[str, Any]:
         "publish_filter_blocked": as_int(windowed_filter.get("blocked")),
     }
     api = {
-        "odds_api_io": {"events_req": as_int(odds.get("event_requests")), "odds_req": as_int(odds.get("odds_requests")), "matched": as_int(odds.get("events_matched")), "offers": as_int(odds.get("offers_parsed")), "books_2plus": as_int(odds.get("matches_with_2plus_books")), "errors": as_int(odds.get("response_errors")), "auth_failed": odds_auth_failed, "plan_restricted": odds_plan_restricted},
-        "sstats": {"requests": as_int(sstats.get("requests")), "contexts": as_int(sstats.get("contexts_built")), "rows": as_int(sstats.get("rows_fetched")), "errors": as_int(sstats.get("response_errors")), "deep_enriched": as_int(first_dict(sstats.get("sstats_deep")).get("contexts_enriched"))},
-        "bzzoiro": {"requests": as_int(bzz.get("requests")), "contexts": as_int(bzz.get("contexts_built")), "events": as_int(bzz.get("events_fetched"), as_int(bzz.get("rows_fetched"))), "secondary_offers_added": as_int(bzz.get("secondary_offers_added")), "overlap": as_int(bzz.get("combo_with_odds_api_io")), "errors": as_int(bzz.get("response_errors"))},
-        "sportlogic": {"enabled": bool(first_dict(data.get("sportlogic_final")).get("sportlogic", {}).get("enabled") if isinstance(first_dict(data.get("sportlogic_final")).get("sportlogic"), dict) else sport.get("enabled")), "requests": as_int(sport.get("requests")), "fixtures": max(as_int(sport.get("fixtures_fetched")), as_int(sport.get("games_fetched"))), "odds_requests": as_int(sport.get("odds_requests")), "matched": as_int(sport.get("events_matched")), "offers": as_int(sport.get("offers_parsed")), "errors": as_int(sport.get("response_errors")), "diagnosis": str(sport.get("diagnosis") or ""), "runtime_error": str(sport.get("runtime_error") or "")},
+        "odds_api_io": {
+            "events_req": as_int(odds.get("event_requests")),
+            "odds_req": as_int(odds.get("odds_requests")),
+            "matched": as_int(odds.get("events_matched")),
+            "offers": as_int(odds.get("offers_parsed")),
+            "books_2plus": as_int(odds.get("matches_with_2plus_books")),
+            "errors": as_int(odds.get("response_errors")),
+            "auth_failed": odds_auth_failed,
+            "plan_restricted": odds_plan_restricted,
+        },
+        "sstats": {
+            "requests": as_int(sstats.get("requests")),
+            "contexts": as_int(sstats.get("contexts_built")),
+            "rows": as_int(sstats.get("rows_fetched")),
+            "errors": as_int(sstats.get("response_errors")),
+            "deep_enriched": as_int(first_dict(sstats.get("sstats_deep")).get("contexts_enriched")),
+        },
+        "bzzoiro": {
+            "requests": as_int(bzz.get("requests")),
+            "contexts": as_int(bzz.get("contexts_built")),
+            "events": as_int(bzz.get("events_fetched"), as_int(bzz.get("rows_fetched"))),
+            "secondary_offers_added": as_int(bzz.get("secondary_offers_added")),
+            "overlap": as_int(bzz.get("combo_with_odds_api_io")),
+            "errors": as_int(bzz.get("response_errors")),
+        },
+        "sportlogic": {
+            "enabled": bool(
+                first_dict(data.get("sportlogic_final")).get("sportlogic", {}).get("enabled")
+                if isinstance(first_dict(data.get("sportlogic_final")).get("sportlogic"), dict)
+                else sport.get("enabled")
+            ),
+            "requests": as_int(sport.get("requests")),
+            "fixtures": max(as_int(sport.get("fixtures_fetched")), as_int(sport.get("games_fetched"))),
+            "odds_requests": as_int(sport.get("odds_requests")),
+            "matched": as_int(sport.get("events_matched")),
+            "offers": as_int(sport.get("offers_parsed")),
+            "errors": as_int(sport.get("response_errors")),
+            "diagnosis": str(sport.get("diagnosis") or ""),
+            "runtime_error": str(sport.get("runtime_error") or ""),
+        },
     }
-    line = {"final_pre_kickoff_checks": as_int(refresh.get("final_pre_kickoff_checks")), "no_more_regular_run_before_kickoff": as_int(refresh.get("no_more_regular_run_before_kickoff")), "seen": as_int(line_guard.get("candidates_seen")), "kept": as_int(line_guard.get("candidates_kept")), "dropped": as_int(line_guard.get("candidates_dropped")), "waiting_next_run": line_waiting_next_run, "dropped_final": line_dropped}
+    line = {
+        "final_pre_kickoff_checks": as_int(refresh.get("final_pre_kickoff_checks")),
+        "no_more_regular_run_before_kickoff": as_int(refresh.get("no_more_regular_run_before_kickoff")),
+        "seen": as_int(line_guard.get("candidates_seen")),
+        "kept": as_int(line_guard.get("candidates_kept")),
+        "dropped": as_int(line_guard.get("candidates_dropped")),
+        "waiting_next_run": line_waiting_next_run,
+        "dropped_final": line_dropped,
+    }
 
     if published_count > 0:
         status, status_ru = "published", "✅ прогноз опубликован"
@@ -586,7 +697,10 @@ def build_payload() -> dict[str, Any]:
     elif publishable <= 0:
         status, status_ru = "candidates_but_quality_rejected", "🟡 кандидаты есть, quality/value не пропустили"
     else:
-        status, status_ru = "coverage_guard_blocked", "🟡 кандидаты есть, coverage/movement guard заблокировал публикацию"
+        status, status_ru = (
+            "coverage_guard_blocked",
+            "🟡 кандидаты есть, coverage/movement guard заблокировал публикацию",
+        )
 
     if published_count > 0:
         top_reason = str(publish_status.get("top_reason_when_published") or "telegram_sent")
@@ -601,7 +715,7 @@ def build_payload() -> dict[str, Any]:
     else:
         top_reason = reasons.most_common(1)[0][0] if reasons else str(fallback_status or "n/a")
     return {
-        "created_at_utc": datetime.now(UTC).isoformat(),
+        **scope,
         "version": "harizon-telegram-report-v6-standalone-single-source",
         "status": status,
         "status_ru": status_ru,
@@ -610,9 +724,19 @@ def build_payload() -> dict[str, Any]:
         "funnel": funnel,
         "api": api,
         "line_guard": line,
-        "reasons": [{"reason": k, "reason_ru": reason_ru(k), "count": int(v)} for k, v in reasons.most_common(12) if int(v) > 0],
-        "samples": {"fallback_evaluated": evaluated[:5], "top_priority_matches": clean_top_priority_samples(refresh.get("top_priority_matches"), 6)},
-        "artifacts": {"debug_age_min": freshness_minutes(DEBUG_PATH), "run_log_age_min": freshness_minutes(EXPORT_DIR / "latest-run-bot.log"), "fallback_age_min": freshness_minutes(EXPORT_DIR / "latest-controlled-fallback-report.json"), "signal_stack_age_min": freshness_minutes(EXPORT_DIR / "latest-signal-stack-runtime.json")},
+        "reasons": [
+            {"reason": k, "reason_ru": reason_ru(k), "count": int(v)} for k, v in reasons.most_common(12) if int(v) > 0
+        ],
+        "samples": {
+            "fallback_evaluated": evaluated[:5],
+            "top_priority_matches": clean_top_priority_samples(refresh.get("top_priority_matches"), 6),
+        },
+        "artifacts": {
+            "debug_age_min": freshness_minutes(DEBUG_PATH),
+            "run_log_age_min": freshness_minutes(EXPORT_DIR / "latest-run-bot.log"),
+            "fallback_age_min": freshness_minutes(EXPORT_DIR / "latest-controlled-fallback-report.json"),
+            "signal_stack_age_min": freshness_minutes(EXPORT_DIR / "latest-signal-stack-runtime.json"),
+        },
     }
 
 
@@ -631,7 +755,10 @@ def render(payload: dict[str, Any]) -> str:
     ]
     combos = c.get("secondary_combinations") if isinstance(c.get("secondary_combinations"), dict) else {}
     if combos:
-        lines.append("• Source combinations: " + ", ".join(f"{k}: {v}" for k, v in sorted(combos.items(), key=lambda item: -as_int(item[1]))[:6]))
+        lines.append(
+            "• Source combinations: "
+            + ", ".join(f"{k}: {v}" for k, v in sorted(combos.items(), key=lambda item: -as_int(item[1]))[:6])
+        )
     lines += [
         "",
         "🧪 Воронка кандидатов",
@@ -654,7 +781,9 @@ def render(payload: dict[str, Any]) -> str:
         f"• bzzoiro: req {bzz['requests']}, ctx {bzz['contexts']}, events {bzz['events']}, secondary offers {bzz['secondary_offers_added']}, overlap odds-api.io {bzz['overlap']}, err {bzz['errors']}",
         f"• sportlogic: enabled {sport['enabled']}, req {sport['requests']}, odds req {sport['odds_requests']}, matched {sport['matched']}, offers {sport['offers']}, err {sport['errors']}",
         "",
-        "🚫 Почему не опубликовано" if payload["status"] != "published" else "🚫 Почему не опубликовано: не применимо, Telegram уже подтвердил отправку",
+        "🚫 Почему не опубликовано"
+        if payload["status"] != "published"
+        else "🚫 Почему не опубликовано: не применимо, Telegram уже подтвердил отправку",
     ]
     reasons = payload.get("reasons") if isinstance(payload.get("reasons"), list) else []
     if reasons:
@@ -669,7 +798,9 @@ def render(payload: dict[str, Any]) -> str:
         lines += ["", "🔎 Проверенные reserve-кандидаты"]
         for idx, row in enumerate([x for x in evaluated if isinstance(x, dict)][:4], 1):
             metrics = first_dict(row.get("metrics"))
-            lines.append(f"{idx}. {row.get('home_team')} — {row.get('away_team')} | {row.get('selection')} @{as_float(metrics.get('odds')):.2f} | EV {as_float(metrics.get('canonical_ev_pct')):+.1f}% | edge {as_float(metrics.get('canonical_edge_pp')):+.1f} п.п. | q {as_float(metrics.get('quality_score')):.1f}")
+            lines.append(
+                f"{idx}. {row.get('home_team')} — {row.get('away_team')} | {row.get('selection')} @{as_float(metrics.get('odds')):.2f} | EV {as_float(metrics.get('canonical_ev_pct')):+.1f}% | edge {as_float(metrics.get('canonical_edge_pp')):+.1f} п.п. | q {as_float(metrics.get('quality_score')):.1f}"
+            )
             reject = ", ".join(reason_ru(str(x)) for x in (row.get("reject_reasons") or [])[:3])
             if reject:
                 lines.append(f"   • reject: {reject}")
@@ -677,13 +808,21 @@ def render(payload: dict[str, Any]) -> str:
     if payload["status"] == "published":
         lines.append("• Прогноз реально опубликован; все цифры выше взяты из одного нормализованного payload.")
     elif odds.get("auth_failed"):
-        lines.append("• Main technical blocker: odds-api.io rejected the configured API key, so the run had too few usable primary lines for candidate generation.")
+        lines.append(
+            "• Main technical blocker: odds-api.io rejected the configured API key, so the run had too few usable primary lines for candidate generation."
+        )
     elif c["bzzoiro_odds_overlap_with_odds_api_io"] < 15:
-        lines.append("• Главный технический bottleneck: мало матчей с 2 independent odds sources. Нужно добирать SportLogic/Bzzoiro overlap, а не ослаблять guards.")
+        lines.append(
+            "• Главный технический bottleneck: мало матчей с 2 independent odds sources. Нужно добирать SportLogic/Bzzoiro overlap, а не ослаблять guards."
+        )
     elif f["fallback_evaluated"] > 0:
-        lines.append("• Candidate pipeline работает: резерв проверял кандидатов, но value/xG/quality не разрешили публикацию.")
+        lines.append(
+            "• Candidate pipeline работает: резерв проверял кандидатов, но value/xG/quality не разрешили публикацию."
+        )
     else:
-        lines.append("• Нужно смотреть candidate factory/mapping: линии и контекст есть, но кандидаты не дошли до проверки.")
+        lines.append(
+            "• Нужно смотреть candidate factory/mapping: линии и контекст есть, но кандидаты не дошли до проверки."
+        )
     lines.append("• Отчёт использует один payload, поэтому секции не должны противоречить друг другу.")
     return "\n".join(lines)
 
@@ -691,18 +830,35 @@ def render(payload: dict[str, Any]) -> str:
 def split_message(text: str, soft_limit: int = 3600) -> list[str]:
     if len(text) <= soft_limit:
         return [text]
-    chunks, current, length = [], [], 0
+    chunks: list[str] = []
+    current: list[str] = []
+    length = 0
     for line in text.splitlines():
         add = len(line) + 1
         if current and length + add > soft_limit:
-            chunks.append("\n".join(current)); current, length = [], 0
-        current.append(line); length += add
+            chunks.append("\n".join(current))
+            current, length = [], 0
+        current.append(line)
+        length += add
     if current:
         chunks.append("\n".join(current))
     return chunks
 
 
+def report_delivery_allowed() -> bool:
+    """Credentials alone never opt a legacy report into delivery."""
+    explicit_false = {"false", "0", "no", "off"}
+    return (
+        str(os.getenv("PUBLISH_DRY_RUN") or "").strip().lower() in explicit_false
+        and str(os.getenv("HARIZON_MANUAL_DRY_RUN") or "false").strip().lower() in explicit_false
+        and str(os.getenv("HARIZON_LEGACY_REPORT_SEND") or "").strip().lower() in {"true", "1", "yes", "on"}
+        and bool(os.getenv("TELEGRAM_CHAT_ID") and (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")))
+    )
+
+
 def send_telegram(text: str) -> bool:
+    if not report_delivery_allowed():
+        return False
     token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
@@ -714,16 +870,20 @@ def send_telegram(text: str) -> bool:
             part = f"🧾 Подробный отчёт run — часть {idx}/{len(chunks)}\n\n" + part
         data = parse.urlencode({"chat_id": chat_id, "text": part, "disable_web_page_preview": "true"}).encode("utf-8")
         try:
-            req = request.Request(f"{{https://api.telegram.org/bot{token}}}/sendMessage", data=data, method="POST")
+            req = request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data, method="POST")
             with request.urlopen(req, timeout=20) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
             try:
                 payload = json.loads(body)
             except Exception:
                 payload = {}
-            result = payload.get("result") if isinstance(payload, dict) and isinstance(payload.get("result"), dict) else {}
+            result = (
+                payload.get("result") if isinstance(payload, dict) and isinstance(payload.get("result"), dict) else {}
+            )
             blocked = isinstance(payload, dict) and bool(payload.get("blocked_by_market_family_publication_guard"))
-            if not (isinstance(payload, dict) and payload.get("ok") is True and result.get("message_id") and not blocked):
+            if not (
+                isinstance(payload, dict) and payload.get("ok") is True and result.get("message_id") and not blocked
+            ):
                 ok = False
         except Exception:
             ok = False
@@ -739,7 +899,7 @@ def main() -> int:
     write_text(OUT_V5_TXT, text + "\n")
     write_json(OUT_JSON, payload)
     write_text(OUT_TXT, text + "\n")
-    if os.getenv("TELEGRAM_CHAT_ID") and (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")):
+    if report_delivery_allowed():
         payload["telegram_sent"] = send_telegram(text)
         write_json(OUT_V5_JSON, payload)
         write_json(OUT_JSON, payload)

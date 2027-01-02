@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -10,6 +11,8 @@ import httpx
 from app.config import Settings
 from app.schemas import Match, MatchContext
 from app.services.api_budget import BudgetedAsyncClient
+from app.services.espn_identity import espn_event_identity, ncaa_league_slug
+from app.services.fixture_identity import direct_fixture_identity
 from app.utils import canonicalize_league_name, canonicalize_team_name, clamp, parse_datetime, score_event_match
 
 ESPN_SOCCER_LEAGUE_ALIASES = {
@@ -147,7 +150,7 @@ class EspnContextProvider:
                     url = f'{self.site_base_url}/sports/soccer/{slug}/scoreboard'
                     stats['scoreboard_requests'] += 1
                     try:
-                        response = await client.get(url, params={'dates': target_day})
+                        response = await client.get(url, params={'dates': target_day, 'limit': 1000})
                     except Exception as exc:
                         stats['response_errors'] += 1
                         stats['last_body_preview'] = f'scoreboard request failed: {exc}'
@@ -259,7 +262,13 @@ class EspnContextProvider:
         return discovered[:limit]
 
     def _league_slug(self, league_name: str) -> str | None:
+        college_slug = ncaa_league_slug(league_name)
+        if college_slug:
+            return college_slug
         key = canonicalize_league_name(league_name)
+        # Do not spend quota on a men's league for women/youth competitions.
+        if re.search(r"\b(?:women|womens|female|u\d{2}|under \d{2})\b", key):
+            return None
         candidates = [key]
         compact = key.replace(' - ', ' ').replace('-', ' ')
         if compact not in candidates:
@@ -298,6 +307,17 @@ class EspnContextProvider:
         best_quality: str | None = None
         best_score = 0.0
         for slug, event in pool:
+            if os.getenv('PUBLICATION_PROFILE') == 'daily_quality':
+                competition = self._event_competition(event)
+                state = ((competition.get('status') or event.get('status') or {}).get('type') or {}).get('state')
+                if state and state != 'pre':
+                    continue
+                if direct_fixture_identity(match, espn_event_identity(event, slug)):
+                    # Ambiguous provider receipts cannot be decided by response order.
+                    if best_event is not None and best_event.get('id') != event.get('id'):
+                        return None, None, None
+                    best_event, best_slug, best_quality = event, slug, 'exact'
+                continue
             start = self._event_start(event)
             if start is None:
                 continue
@@ -319,6 +339,8 @@ class EspnContextProvider:
                 best_quality = quality
                 best_event = event
                 best_slug = slug
+        if os.getenv('PUBLICATION_PROFILE') == 'daily_quality':
+            return best_event, best_slug, best_quality
         threshold = float(getattr(self.settings, 'espn_event_match_threshold', 44.0) or 44.0)
         return (best_event, best_slug, best_quality) if best_score >= threshold else (None, None, None)
 
@@ -341,63 +363,67 @@ class EspnContextProvider:
         away_prob: float | None = None
         draw_prob: float | None = None
         summary_payload: dict[str, Any] | None = None
+        summary_observed_at: datetime | None = None
 
-        probability_url = f'{self.core_base_url}/sports/soccer/leagues/{slug}/events/{event_id}/competitions/{competition_id}/probabilities'
-        stats['probability_requests'] += 1
-        try:
-            response = await client.get(probability_url)
-        except Exception as exc:
-            stats['response_errors'] += 1
-            stats['last_body_preview'] = f'probabilities request failed: {exc}'
-            response = None
-        if response is not None:
-            stats['http_statuses'].append(response.status_code)
-            stats['last_body_preview'] = response.text[:1200]
-            if response.status_code == 200:
-                payload = self._safe_json(response)
-                item = self._probability_item(payload)
-                if item is not None:
-                    home_prob = self._to_float(item.get('homeWinPercentage'))
-                    away_prob = self._to_float(item.get('awayWinPercentage'))
-                    draw_prob = self._to_float(item.get('tiePercentage'))
-                    if len(preview['sample_probabilities']) < 3:
-                        preview['sample_probabilities'].append(item)
-            else:
-                soft_statuses = {str(item).strip() for item in (getattr(self.settings, 'espn_soft_fail_statuses', []) or [])}
-                if str(response.status_code) in soft_statuses:
-                    stats['soft_failures'] += 1
+        scoreboard_only = os.getenv('PUBLICATION_PROFILE') == 'daily_quality' and slug.startswith('usa.ncaa.')
+        if not scoreboard_only:
+            probability_url = f'{self.core_base_url}/sports/soccer/leagues/{slug}/events/{event_id}/competitions/{competition_id}/probabilities'
+            stats['probability_requests'] += 1
+            try:
+                response = await client.get(probability_url)
+            except Exception as exc:
+                stats['response_errors'] += 1
+                stats['last_body_preview'] = f'probabilities request failed: {exc}'
+                response = None
+            if response is not None:
+                stats['http_statuses'].append(response.status_code)
+                stats['last_body_preview'] = response.text[:1200]
+                if response.status_code == 200:
+                    payload = self._safe_json(response)
+                    item = self._probability_item(payload)
+                    if item is not None:
+                        home_prob = self._to_float(item.get('homeWinPercentage'))
+                        away_prob = self._to_float(item.get('awayWinPercentage'))
+                        draw_prob = self._to_float(item.get('tiePercentage'))
+                        if len(preview['sample_probabilities']) < 3:
+                            preview['sample_probabilities'].append(item)
                 else:
-                    stats['response_errors'] += 1
+                    soft_statuses = {str(item).strip() for item in (getattr(self.settings, 'espn_soft_fail_statuses', []) or [])}
+                    if str(response.status_code) in soft_statuses:
+                        stats['soft_failures'] += 1
+                    else:
+                        stats['response_errors'] += 1
 
-        summary_url = f'{self.site_base_url}/sports/soccer/{slug}/summary'
-        stats['summary_requests'] += 1
-        try:
-            response = await client.get(summary_url, params={'event': event_id})
-        except Exception as exc:
-            stats['response_errors'] += 1
-            stats['last_body_preview'] = f'summary request failed: {exc}'
-            response = None
-        if response is not None:
-            stats['http_statuses'].append(response.status_code)
-            stats['last_body_preview'] = response.text[:1200]
-            if response.status_code == 200:
-                payload = self._safe_json(response)
-                if isinstance(payload, dict):
-                    summary_payload = payload
-                    predictor = self._extract_predictor(payload)
-                    if predictor is not None and (home_prob is None or away_prob is None):
-                        maybe_home = self._to_float((predictor.get('homeTeam') or {}).get('gameProjection'))
-                        maybe_away = self._to_float((predictor.get('awayTeam') or {}).get('gameProjection'))
-                        if maybe_home is not None:
-                            home_prob = maybe_home / 100.0 if maybe_home > 1.0 else maybe_home
-                        if maybe_away is not None:
-                            away_prob = maybe_away / 100.0 if maybe_away > 1.0 else maybe_away
-            else:
-                soft_statuses = {str(item).strip() for item in (getattr(self.settings, 'espn_soft_fail_statuses', []) or [])}
-                if str(response.status_code) in soft_statuses:
-                    stats['soft_failures'] += 1
+            summary_url = f'{self.site_base_url}/sports/soccer/{slug}/summary'
+            stats['summary_requests'] += 1
+            try:
+                response = await client.get(summary_url, params={'event': event_id})
+            except Exception as exc:
+                stats['response_errors'] += 1
+                stats['last_body_preview'] = f'summary request failed: {exc}'
+                response = None
+            if response is not None:
+                stats['http_statuses'].append(response.status_code)
+                stats['last_body_preview'] = response.text[:1200]
+                if response.status_code == 200:
+                    payload = self._safe_json(response)
+                    if isinstance(payload, dict):
+                        summary_payload = payload
+                        summary_observed_at = datetime.now(UTC)
+                        predictor = self._extract_predictor(payload)
+                        if predictor is not None and (home_prob is None or away_prob is None):
+                            maybe_home = self._to_float((predictor.get('homeTeam') or {}).get('gameProjection'))
+                            maybe_away = self._to_float((predictor.get('awayTeam') or {}).get('gameProjection'))
+                            if maybe_home is not None:
+                                home_prob = maybe_home / 100.0 if maybe_home > 1.0 else maybe_home
+                            if maybe_away is not None:
+                                away_prob = maybe_away / 100.0 if maybe_away > 1.0 else maybe_away
                 else:
-                    stats['response_errors'] += 1
+                    soft_statuses = {str(item).strip() for item in (getattr(self.settings, 'espn_soft_fail_statuses', []) or [])}
+                    if str(response.status_code) in soft_statuses:
+                        stats['soft_failures'] += 1
+                    else:
+                        stats['response_errors'] += 1
 
         home_form = self._form_score(home_team)
         away_form = self._form_score(away_team)
@@ -409,6 +435,8 @@ class EspnContextProvider:
             summary_home_form, summary_away_form = self._summary_form_scores(summary_payload, match.home_team, match.away_team)
             home_form = home_form if home_form is not None else summary_home_form
             away_form = away_form if away_form is not None else summary_away_form
+        if scoreboard_only and (home_form is None or away_form is None):
+            return None
         partial_context = False
         if home_prob is None or away_prob is None:
             if home_form is not None and away_form is not None:
@@ -460,6 +488,44 @@ class EspnContextProvider:
             stats['partial_contexts_built'] += 1
         confidence = clamp(confidence, 50.0, 74.0)
 
+        evidence = self._injury_evidence_receipt(
+            summary_payload, match.home_team, match.away_team,
+            enabled=bool(getattr(self.settings, 'espn_enable_injuries', True)),
+            scoreboard_only=scoreboard_only,
+        )
+        aggregate = stats.setdefault('injury_evidence', {})
+        for key, count in evidence.items():
+            aggregate[key] = aggregate.get(key, 0) + count
+
+        # Keep the per-context receipt in provider stats, not MatchContext:
+        # detail-key heuristics and numeric feature inputs must stay identical.
+        raw_start = event.get("date")
+        provider_start = None
+        if isinstance(raw_start, str):
+            try:
+                parsed = datetime.fromisoformat(raw_start.replace("Z", "+00:00"))
+                if parsed.utcoffset() is not None:
+                    provider_start = parsed
+            except ValueError:
+                pass
+        match_start = match.commence_time
+        pre_kickoff = bool(
+            summary_observed_at is not None and provider_start is not None
+            and match_start.utcoffset() is not None
+            and provider_start == match_start and summary_observed_at < match_start
+        )
+        stats.setdefault("injury_evidence_by_fixture", []).append({
+            "match_key": match.match_key,
+            "match_kickoff": match_start.isoformat(),
+            "provider_event_id": event_id,
+            "provider_kickoff": provider_start.isoformat() if provider_start else None,
+            "league_slug": slug,
+            "summary_observed_at_utc": summary_observed_at.isoformat() if summary_observed_at else None,
+            "summary_pre_exact_kickoff": pre_kickoff,
+            "structure_counts": evidence,
+            "legacy_numeric_counts": {"home": home_injuries, "away": away_injuries},
+        })
+
         return MatchContext(
             source='espn',
             payload={'event': event, 'probabilities': {'home': probs['home'], 'away': probs['away'], 'draw': probs['draw']}},
@@ -482,6 +548,7 @@ class EspnContextProvider:
                 'home_absences': home_injuries,
                 'away_absences': away_injuries,
                 'espn_partial_context': partial_context,
+                'espn_scoreboard_only': scoreboard_only,
             },
         )
 
@@ -566,6 +633,88 @@ class EspnContextProvider:
         if any(token in lower for token in ('question', 'day-to-day', 'fitness test')):
             return float(getattr(self.settings, 'espn_injury_questionable_weight', 0.35) or 0.35)
         return 0.0
+
+    @staticmethod
+    def _injury_evidence_receipt(
+        payload: dict[str, Any] | None,
+        home_team: str,
+        away_team: str,
+        *,
+        enabled: bool,
+        scoreboard_only: bool,
+    ) -> dict[str, int]:
+        """Aggregate structure-only diagnostics, never infer injury-free teams."""
+        counts: Counter[str] = Counter(contexts=1)
+        if scoreboard_only:
+            counts["summary_not_requested_scoreboard_only"] += 1
+        elif payload is None:
+            counts["summary_missing_or_invalid"] += 1
+        else:
+            counts["summary_object_received"] += 1
+        if not enabled:
+            counts["injury_processing_disabled"] += 1
+            return dict(counts)
+        if payload is None:
+            counts["injury_coverage_unknown_no_summary"] += 1
+            return dict(counts)
+
+        lists: list[list[Any]] = []
+        malformed_fields = 0
+
+        def walk(node: Any) -> None:
+            nonlocal malformed_fields
+            if isinstance(node, dict):
+                for name, value in node.items():
+                    if name == "injuries":
+                        if isinstance(value, list):
+                            lists.append(value)
+                        else:
+                            malformed_fields += 1
+                    else:
+                        walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        walk(payload)
+        counts["injury_collection_lists"] += len(lists)
+        counts["injury_malformed_fields"] += malformed_fields
+        if not lists:
+            counts["injury_coverage_unknown_no_list"] += 1
+        elif not any(lists):
+            counts["injury_coverage_unknown_empty_lists"] += 1
+        else:
+            counts["injury_lists_with_items"] += 1
+
+        # Inspect only explicit team fields; player display names are not team
+        # identity. A nested team object is not converted into a string.
+        home_key, away_key = (canonicalize_team_name(name) for name in (home_team, away_team))
+        for collection in lists:
+            for item in collection:
+                counts["injury_list_items"] += 1
+                if not isinstance(item, dict):
+                    counts["injury_non_object_items"] += 1
+                    continue
+                names = [item.get("teamName")]
+                team = item.get("team")
+                if isinstance(team, dict):
+                    names.extend(team.get(name) for name in ("displayName", "shortDisplayName", "name"))
+                elif isinstance(team, str):
+                    names.append(team)
+                if isinstance(team, dict):
+                    counts["injury_nested_team_items"] += 1
+                keys = {canonicalize_team_name(name) for name in names if isinstance(name, str) and name.strip()}
+                home_match = bool(home_key and home_key in keys)
+                away_match = bool(away_key and away_key in keys)
+                if home_match and away_match:
+                    counts["injury_ambiguous_team_items"] += 1
+                elif home_match:
+                    counts["injury_explicit_home_name_items"] += 1
+                elif away_match:
+                    counts["injury_explicit_away_name_items"] += 1
+                else:
+                    counts["injury_unmapped_team_items"] += 1
+        return dict(counts)
 
     @staticmethod
     def _extract_injury_counts(payload: dict[str, Any], home_team: str, away_team: str) -> tuple[int, int]:

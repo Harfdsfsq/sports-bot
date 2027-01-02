@@ -64,11 +64,9 @@ def _sent_row(row: Any) -> bool:
     if not isinstance(row, dict):
         return False
     value = str(row.get("telegram_sent") or "").strip().lower()
-    lifecycle = str(
-        row.get("publication_lifecycle_status")
-        or row.get("publication_lifecycle_stage")
-        or ""
-    ).strip().lower()
+    lifecycle = (
+        str(row.get("publication_lifecycle_status") or row.get("publication_lifecycle_stage") or "").strip().lower()
+    )
     return value in {"1", "true", "yes", "on"} or lifecycle == "telegram_sent"
 
 
@@ -96,11 +94,7 @@ def _debug_summary(payload: Any) -> dict[str, Any]:
 
 def _debug_started_at(payload: Any) -> datetime | None:
     summary = _debug_summary(payload)
-    return _parse_time(
-        summary.get("started_time_utc")
-        or summary.get("started_at_utc")
-        or summary.get("started_time")
-    )
+    return _parse_time(summary.get("started_time_utc") or summary.get("started_at_utc") or summary.get("started_time"))
 
 
 def _run_lifecycle_truth(now: datetime) -> dict[str, Any]:
@@ -113,45 +107,36 @@ def _run_lifecycle_truth(now: datetime) -> dict[str, Any]:
 
     debug = v13._load(DEBUG, {})
     debug_started = _debug_started_at(debug)
+    current_lifecycle = bool(started is not None and timedelta(0) <= now - started <= timedelta(hours=2))
     fresh_debug = bool(
-        started is not None
-        and debug_started is not None
-        and started - timedelta(minutes=1) <= debug_started <= now + timedelta(minutes=2)
+        debug_started is not None
+        and timedelta(0) <= now - debug_started <= timedelta(hours=2)
+        and (not current_lifecycle or (started is not None and started - timedelta(minutes=1) <= debug_started))
     )
 
-    step_text = _read_text(STEP_STATUS)
+    # An unscoped step-status file from a previous run is not evidence that the
+    # new run failed. A lifecycle timestamp is needed to interpret it.
+    raw_step_text = _read_text(STEP_STATUS)
+    step_text = raw_step_text if current_lifecycle else ""
     step_lower = step_text.lower()
     status_match = re.search(r"status\s+(\d+)", step_lower)
     process_status = int(status_match.group(1)) if status_match else None
-    timed_out = process_status == 124 or bool(
-        re.search(r"\brun bot timed out\b", step_lower)
-    )
-    failed_step = "run bot failed" in step_lower or (
-        process_status is not None and process_status != 0
-    )
+    timed_out = process_status == 124 or bool(re.search(r"\brun bot timed out\b", step_lower))
+    failed_step = "run bot failed" in step_lower or (process_status is not None and process_status != 0)
     step_ok = "run bot ok" in step_lower
     lifecycle_status = str(lifecycle.get("status") or "").strip().lower()
-    current_lifecycle = bool(
-        started is not None
-        and timedelta(0) <= now - started <= timedelta(hours=2)
-    )
 
     failure_reason = ""
-    failure_detail = _runtime_failure_detail()
+    failure_detail = _runtime_failure_detail() if current_lifecycle else ""
     if timed_out:
         failure_reason = "runner_timeout_status_124"
     elif failed_step:
         failure_reason = f"runner_failed_status_{process_status or 'unknown'}"
-    elif lifecycle_status in {"failed", "timed_out", "timeout", "error"}:
+    elif current_lifecycle and lifecycle_status in {"failed", "timed_out", "timeout", "error"}:
         failure_reason = f"runner_{lifecycle_status}"
     elif current_lifecycle and not fresh_debug and step_ok:
         failure_reason = "runner_completed_without_fresh_debug"
-    elif (
-        current_lifecycle
-        and not fresh_debug
-        and age_minutes is not None
-        and age_minutes >= 8.0
-    ):
+    elif current_lifecycle and not fresh_debug and age_minutes is not None and age_minutes >= 8.0:
         failure_reason = "runner_incomplete_without_fresh_debug"
 
     return {
@@ -166,6 +151,7 @@ def _run_lifecycle_truth(now: datetime) -> dict[str, Any]:
         "debug_started_at_utc": debug_started.isoformat() if debug_started is not None else None,
         "fresh_debug": fresh_debug,
         "step_status_text": step_text[:300],
+        "unscoped_step_status_ignored": bool(raw_step_text and not current_lifecycle),
         "process_status": process_status,
         "timed_out": timed_out,
         "failed": bool(failure_reason),
@@ -193,9 +179,7 @@ def _current_run_anchor(now: datetime) -> tuple[datetime, str]:
         if not isinstance(payload, dict):
             continue
         parsed = _parse_time(
-            payload.get("created_at_utc")
-            or payload.get("started_at_utc")
-            or payload.get("created_at")
+            payload.get("created_at_utc") or payload.get("started_at_utc") or payload.get("created_at")
         )
         if parsed is not None and timedelta(0) <= now - parsed <= timedelta(hours=2):
             return parsed - timedelta(minutes=1), filename
@@ -222,12 +206,33 @@ def current_run_sent_rows(
     return result
 
 
+def _current_fallback_count(anchor: datetime, now: datetime) -> int:
+    report = v13._load(EXPORT / "latest-controlled-fallback-report.json", {})
+    if not isinstance(report, dict) or report.get("dry_run") is not False or report.get("published") is not True:
+        return 0
+    if report.get("status") != "published":
+        return 0
+    created = _parse_time(report.get("created_at_utc") or report.get("created_at"))
+    if created is None or not anchor <= created <= now:
+        return 0
+    selected = report.get("selected_all")
+    if not isinstance(selected, list):
+        return 0
+    keys = {
+        str(row.get("canonical_publication_key") or row.get("dedupe_key"))
+        for row in selected
+        if isinstance(row, dict) and row.get("telegram_sent") is True
+        and (row.get("canonical_publication_key") or row.get("dedupe_key"))
+    }
+    return len(keys)
+
+
 def _debug_truth(now: datetime | None = None) -> tuple[dict[str, Any], dict[str, Any], str]:
     current = (now or datetime.now(UTC)).astimezone(UTC)
     payload = v13._load(DEBUG, {})
     lifecycle = _run_lifecycle_truth(current)
-    if lifecycle.get("current") and not lifecycle.get("fresh_debug"):
-        return {}, {}, str(lifecycle.get("failure_reason") or "stale_debug_ignored")
+    if not lifecycle.get("fresh_debug"):
+        return {}, {}, str(lifecycle.get("failure_reason") or "")
     if not isinstance(payload, dict):
         return {}, {}, ""
     summary = _debug_summary(payload)
@@ -302,9 +307,7 @@ def _repair_odds_event_bootstrap_api(
     bootstrap = bootstrap if isinstance(bootstrap, dict) else {}
     if not bootstrap:
         match_bootstrap = source_stats.get("match_bootstrap")
-        match_bootstrap = (
-            match_bootstrap if isinstance(match_bootstrap, dict) else {}
-        )
+        match_bootstrap = match_bootstrap if isinstance(match_bootstrap, dict) else {}
         attempts = match_bootstrap.get("attempts")
         attempts = attempts if isinstance(attempts, dict) else {}
         candidate = attempts.get("odds_api_io")
@@ -354,14 +357,10 @@ def repair_payload(payload: Any, *, now: datetime | None = None) -> dict[str, An
     main_count = debug_count if debug_counter_declared else len(fresh_picks)
 
     cumulative_sent_picks = (
-        sum(_sent_row(row) for row in picks if isinstance(row, dict))
-        if isinstance(picks, list)
-        else 0
+        sum(_sent_row(row) for row in picks if isinstance(row, dict)) if isinstance(picks, list) else 0
     )
     cumulative_sent_pending = (
-        sum(_sent_row(row) for row in pending if isinstance(row, dict))
-        if isinstance(pending, list)
-        else 0
+        sum(_sent_row(row) for row in pending if isinstance(row, dict)) if isinstance(pending, list) else 0
     )
 
     funnel = payload.setdefault("funnel", {})
@@ -369,8 +368,10 @@ def repair_payload(payload: Any, *, now: datetime | None = None) -> dict[str, An
         funnel = {}
         payload["funnel"] = funnel
     old_main = int(funnel.get("main_pipeline_published_count") or 0)
-    fallback_count = int(funnel.get("fallback_published_count") or 0)
-    if lifecycle.get("failed") and not lifecycle.get("fresh_debug"):
+    fallback_count = _current_fallback_count(anchor, now)
+    funnel["fallback_published_count"] = fallback_count
+    unmeasured = bool(lifecycle.get("failed") and not lifecycle.get("fresh_debug"))
+    if unmeasured:
         _zero_stale_main_funnel(funnel)
         main_count = 0
         debug_counter_declared = False
@@ -387,9 +388,7 @@ def repair_payload(payload: Any, *, now: datetime | None = None) -> dict[str, An
             "current_run_sent_picks_count": main_count,
             "cumulative_sent_picks_count": cumulative_sent_picks,
             "cumulative_sent_pending_count": cumulative_sent_pending,
-            "ignored_cumulative_sent_picks_count": max(
-                0, cumulative_sent_picks - main_count
-            ),
+            "ignored_cumulative_sent_picks_count": max(0, cumulative_sent_picks - main_count),
             "ignored_ledger_sent_pending_count": cumulative_sent_pending,
             "old_main_pipeline_count": old_main,
             "published_at_utc_accepted_as_send_evidence": False,
@@ -405,9 +404,7 @@ def repair_payload(payload: Any, *, now: datetime | None = None) -> dict[str, An
             "main_pipeline_publication_counter_diagnostics": diagnostics,
             "published_count": published_count,
             "fallback_published": fallback_count > 0,
-            "final_publication_status": (
-                "published" if published_count > 0 else "not_published"
-            ),
+            "final_publication_status": ("published" if published_count > 0 else "not_published"),
         }
     )
 
@@ -416,6 +413,7 @@ def repair_payload(payload: Any, *, now: datetime | None = None) -> dict[str, An
         report_diagnostics = {}
         payload["diagnostics"] = report_diagnostics
     report_diagnostics["main_run_lifecycle"] = lifecycle
+    report_diagnostics["main_run_funnel_measured"] = False if unmeasured else (True if lifecycle.get("fresh_debug") else None)
     error = str(lifecycle.get("failure_reason") or debug_error).strip()
     if error:
         report_diagnostics["runner_error"] = error
@@ -468,14 +466,36 @@ def repair_payload(payload: Any, *, now: datetime | None = None) -> dict[str, An
     return payload
 
 
+def render_run_report(payload: dict[str, Any], base_render: Any) -> str:
+    diagnostics = payload.get("diagnostics") or {}
+    if diagnostics.get("main_run_funnel_measured") is False:
+        lifecycle = diagnostics.get("main_run_lifecycle") or {}
+        process_status = lifecycle.get("process_status")
+        reason = f" (status {process_status})" if process_status is not None else ""
+        return (
+            f"🧾 HARIZON — основной prediction run не завершён{reason}\n"
+            "• Главная причина отсутствия свежего результата: "
+            f"{lifecycle.get('failure_reason') or 'ошибка запуска'}\n"
+            "• Воронка и матрица не обновлены в этом run. Нулевые значения "
+            "не являются измерением покрытия; сохранённые диагностики не выдаются за текущие."
+            + (f"\n• Подтверждённые свежие публикации fallback: {(payload.get('funnel') or {}).get('fallback_published_count', 0)}")
+        )
+    rendered = str(base_render(payload))
+    if diagnostics.get("main_run_funnel_measured") is None:
+        return "⚠️ Свежесть основной воронки не подтверждена; показатели ниже могут быть историческими.\n" + rendered
+    return rendered
+
+
 def _install(module: Any) -> None:
-    base = module.v9.v8.v7.v5
+    base = module
     original_build = base.build_payload
+    original_render = base.render
 
     def build_payload() -> dict[str, Any]:
         return repair_payload(original_build())
 
     base.build_payload = build_payload
+    base.render = lambda payload: render_run_report(payload, original_render)
 
 
 def main() -> int:
@@ -486,10 +506,9 @@ def main() -> int:
     except Exception:
         pass
     v13._refresh_truth()
-    module = v13._load_v12()
-    v13._install(module)
+    module = v13._load_v5()
     _install(module)
-    return int(module.v9.v8.v7.v5.main() or 0)
+    return int(module.main() or 0)
 
 
 if __name__ == "__main__":

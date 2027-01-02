@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from app.services import daily_coverage_common as common
 from app.services import daily_coverage_plan as plan
 
@@ -39,9 +41,13 @@ def _paths(monkeypatch, tmp_path: Path) -> tuple[Path, Path]:
     return day_dir, export_dir
 
 
-def test_three_unique_runs_expand_target_to_300(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("phases", [(150, 250, 300), (300, 300, 300)])
+def test_three_unique_runs_expand_target_to_300(monkeypatch, tmp_path: Path, phases) -> None:
     day_dir, _ = _paths(monkeypatch, tmp_path)
     monkeypatch.setattr(plan, "focused_alpha_enabled", lambda: False)
+    # Strict preparation deliberately installs 300/300/300 globally. Exercise
+    # both the phased legacy contract and that explicit strict configuration.
+    monkeypatch.setattr(plan, "PHASE_TARGETS", phases)
     monkeypatch.setenv("APP_TIMEZONE", "UTC")
     monkeypatch.setenv("DAY_INVENTORY_TARGET_DATE", "2026-07-18")
     now = datetime(2026, 7, 18, 0, 0, tzinfo=UTC)
@@ -53,7 +59,7 @@ def test_three_unique_runs_expand_target_to_300(monkeypatch, tmp_path: Path) -> 
     for run_id in ("101", "102", "103"):
         monkeypatch.setenv("GITHUB_RUN_ID", run_id)
         targets.append(plan.prepare_daily_coverage(now)["phase_cumulative_target"])
-    assert targets == [150, 250, 300]
+    assert targets == list(phases)
 
 
 def test_accounts_and_synthetic_context_are_not_independent() -> None:

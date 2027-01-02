@@ -3,7 +3,7 @@ import runpy
 from pathlib import Path
 
 
-def test_secondary_context_writes_canonical_bridge_keys(tmp_path, monkeypatch):
+def test_secondary_probe_cannot_create_canonical_or_reversed_context_keys(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = tmp_path / '.data' / 'exports'
     out.mkdir(parents=True)
@@ -29,10 +29,8 @@ def test_secondary_context_writes_canonical_bridge_keys(tmp_path, monkeypatch):
         assert exc.code in (0, None)
     index = json.loads((out / 'latest-context-source-index.json').read_text(encoding='utf-8'))
     by = index['by_match']
-    assert 'soccer|chattanooga|orlando city b|2026-05-31' in by
-    assert 'soccer|orlando_city_b|chattanooga_fc|2026-05-31' in by
-    assert 'soccer|chattanooga_fc|orlando_city_b|2026-05-31' in by
-    assert by['soccer|orlando_city_b|chattanooga_fc|2026-05-31'] == ['highlightly']
+    assert by == {}
     report = json.loads((out / 'latest-targeted-secondary-context-merge.json').read_text(encoding='utf-8'))
-    assert report['additions'] == 1
-    assert report['bridge_additions'] >= 2
+    assert report['additions'] == 0
+    assert report['bridge_additions'] == 0
+    assert report['fixture_observations_not_context'] == 1

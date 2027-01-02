@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Authoritative full-cohort API policy.
 
 The old policy spent most secondary-provider quota only when odds-api.io was empty.
@@ -7,6 +5,8 @@ That can create candidates, but it can never produce 2 independent odds sources 
 all 300 rows.  This policy makes every configured independent provider work on the
 coverage deficit, persists its evidence and keeps publication guards unchanged.
 """
+
+from __future__ import annotations
 
 import json
 import os
@@ -69,7 +69,7 @@ def install() -> dict[str, Any]:
     sstats = 150 if _present("SSTATS_API_KEY") else 0
     bzzoiro = 200 if _present("BZZOIRO_API_KEY") else 0
     allsports = 96 if _present("ALLSPORTSAPI_API_KEY", "ALLSPORTSAPI_KEY") else 0
-    sportlogic = 30 if _present("SPORTLOGIC_API_KEY", "SPORTLOGIC_KEY", "SPORTLOGIC_TOKEN") else 0
+    sportlogic = 0  # Adapter intentionally disabled, even with credentials.
     football_data = 12 if _present("FOOTBALL_DATA_API_KEY", "FOOTBALL_DATA_KEY") else 0
     thesportsdb = 20 if _present("THESPORTSDB_API_KEY") else 8
     api_football = 40 if _present("API_FOOTBALL_KEY", "API_FOOTBALL_API_KEY") else 0
@@ -78,8 +78,8 @@ def install() -> dict[str, Any]:
         "CORE_COVERAGE_QUOTA_OVERRIDE_ENABLED": "true",
         "CORE_COVERAGE_QUOTA_OVERRIDE_VERSION": "v4-verified-300-completion",
         "HARIZON_AUTONOMOUS_ACCUMULATION_MODE": "true",
-        "HARIZON_PRIMARY_PROVIDERS": "odds_api_io,sstats_pari,bzzoiro,allsportsapi,sportlogic,sstats",
-        "HARIZON_ALLOWED_PROVIDER_SET": "odds_api_io,sstats_pari,bzzoiro,allsportsapi,sportlogic,sstats,football_data,thesportsdb,espn,openligadb,openfootball,clubelo,api_football",
+        "HARIZON_PRIMARY_PROVIDERS": "odds_api_io,sstats_pari,bzzoiro,allsportsapi,sstats",
+        "HARIZON_ALLOWED_PROVIDER_SET": "odds_api_io,sstats_pari,bzzoiro,allsportsapi,sstats,football_data,thesportsdb,espn,openligadb,openfootball,clubelo,api_football",
         "ALL_SOURCES_FREE_MAXIMIZE": "true",
         "PROVIDER_REQUEST_BUDGET_MODE": "hard_provider_caps",
         "PROVIDER_REQUEST_BUDGET_DISABLE_DAILY_MONTHLY": "false",
@@ -109,6 +109,7 @@ def install() -> dict[str, Any]:
         "ENABLE_ODDS_API_IO": "true" if odds_total else "false",
         "ODDS_API_IO_PER_RUN_MAX": str(odds_total),
         "ODDS_API_IO_MAX_HTTP_REQUESTS_PER_RUN": str(odds_total),
+        "ODDS_API_IO_MAX_REQUESTS_PER_RUN": str(odds_total),
         "ODDS_API_IO_ACCOUNT1_PER_RUN_MAX": str(odds1),
         "ODDS_API_IO_ACCOUNT2_PER_RUN_MAX": str(odds2),
         "ODDS_API_IO_ACCOUNT1_MAX_REQUESTS_PER_RUN": str(odds1),
@@ -183,17 +184,23 @@ def install() -> dict[str, Any]:
         # OddsPapi provider is a no-op compatibility stub; keep its slot free for Pari.
         "ENABLE_ODDSPAPI": "false",
         "ODDSPAPI_ENABLED": "false",
-        # SportLogic remains inside its documented 500/day and 10/min limits.
-        "SPORTLOGIC_ENABLED": "true" if sportlogic else "false",
-        "ENABLE_SPORTLOGIC": "true" if sportlogic else "false",
-        "SPORTLOGIC_CONTROLLED_ODDS_ENABLED": "true" if sportlogic else "false",
-        "SPORTLOGIC_PER_RUN_MAX": str(sportlogic),
-        "SPORTLOGIC_MAX_HTTP_REQUESTS_PER_RUN": str(sportlogic),
-        "SPORTLOGIC_REQUESTS_MAX_PER_RUN": str(sportlogic),
-        "SPORTLOGIC_REQUEST_BUDGET_GRANTED": str(sportlogic),
-        "SPORTLOGIC_MATCH_LIMIT": "300",
-        "SPORTLOGIC_CONTEXT_MATCH_LIMIT": "100",
-        "SPORTLOGIC_ODDS_MATCH_LIMIT": str(sportlogic),
+        # SportLogic is an inert adapter. Never allocate quota to it.
+        "SPORTLOGIC_ENABLED": "false",
+        "ENABLE_SPORTLOGIC": "false",
+        "DAY_INVENTORY_ENABLE_SPORTLOGIC": "false",
+        "SPORTLOGIC_CONTROLLED_ODDS_ENABLED": "false",
+        "SPORTLOGIC_BROAD_FALLBACK_ENABLED": "false",
+        "SPORTLOGIC_DOCS_DATE_FALLBACK_ENABLED": "false",
+        "SPORTLOGIC_DOCS_PATH_PROBE_ENABLED": "false",
+        "SPORTLOGIC_PER_RUN_MAX": "0",
+        "SPORTLOGIC_MAX_HTTP_REQUESTS_PER_RUN": "0",
+        "SPORTLOGIC_REQUESTS_MAX_PER_RUN": "0",
+        "SPORTLOGIC_MAX_REQUESTS_PER_RUN": "0",
+        "SPORTLOGIC_REQUEST_BUDGET_GRANTED": "0",
+        "DAY_INVENTORY_SPORTLOGIC_MAX_REQUESTS": "0",
+        "SPORTLOGIC_MATCH_LIMIT": "0",
+        "SPORTLOGIC_CONTEXT_MATCH_LIMIT": "0",
+        "SPORTLOGIC_ODDS_MATCH_LIMIT": "0",
         # Independent context APIs.
         "ENABLE_FOOTBALL_DATA_CONTEXT": "true" if football_data else "false",
         "FOOTBALL_DATA_ENABLED": "true" if football_data else "false",
@@ -253,6 +260,11 @@ def install() -> dict[str, Any]:
         "secondary_odds_rescue": _run_installer("app.services.secondary_odds_rescue_runtime_patch"),
         "strict_inventory_sync": _run_installer("app.services.strict_coverage_inventory_sync"),
     }
+    # Some historical installers turn providers on based solely on a key.
+    # Reassert the disabling policy after they finish and keep report/env aligned.
+    _apply({key: value for key, value in env.items() if "SPORTLOGIC" in key or key in {
+        "HARIZON_PRIMARY_PROVIDERS", "HARIZON_ALLOWED_PROVIDER_SET",
+    }})
     report = {
         "created_at_utc": datetime.now(UTC).isoformat(),
         "status": "installed",
@@ -261,7 +273,7 @@ def install() -> dict[str, Any]:
         "patches": patches,
         "strict_publication": {
             "A": {"min_exact_odds_sources": 2, "min_bookmakers": 2, "min_core_context_sources": 2},
-            "B": {"min_exact_odds_sources": 1, "min_bookmakers": 2, "min_core_context_sources": 1},
+            "B": {"min_exact_odds_sources": 1, "min_bookmakers": 2, "min_core_context_sources": 2},
         },
         "selection": "actual evidence first; discovery hints never counted as evidence",
         "publication_contract_relaxed": False,

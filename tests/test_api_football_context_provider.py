@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 from app.providers.api_football import ApiFootballContextProvider
 from app.schemas import Match
@@ -22,9 +24,22 @@ def _match() -> Match:
     )
 
 
+def _isolate_runtime_policy(monkeypatch) -> None:
+    from app.services import runtime_preflight
+
+    # _set_full_cohort_runtime intentionally mutates process-wide policy in
+    # production. Tests must not leave those mutations behind for other profiles.
+    env = dict(os.environ)
+    monkeypatch.setattr(preparation, "os", SimpleNamespace(environ=env, getenv=env.get))
+    if hasattr(runtime_preflight, "AUTONOMOUS_ACCUMULATION_POLICY"):
+        monkeypatch.setattr(runtime_preflight, "AUTONOMOUS_ACCUMULATION_POLICY",
+                            dict(runtime_preflight.AUTONOMOUS_ACCUMULATION_POLICY))
+
+
 def test_api_football_is_not_enabled_without_secret(monkeypatch) -> None:
     monkeypatch.delenv("API_FOOTBALL_KEY", raising=False)
 
+    _isolate_runtime_policy(monkeypatch)
     activated = preparation._set_full_cohort_runtime()
 
     assert activated == {"api_football": False}
@@ -33,6 +48,7 @@ def test_api_football_is_not_enabled_without_secret(monkeypatch) -> None:
 def test_api_football_is_enabled_with_bounded_budget(monkeypatch) -> None:
     monkeypatch.setenv("API_FOOTBALL_KEY", "test-secret")
 
+    _isolate_runtime_policy(monkeypatch)
     activated = preparation._set_full_cohort_runtime()
 
     assert activated == {"api_football": True}

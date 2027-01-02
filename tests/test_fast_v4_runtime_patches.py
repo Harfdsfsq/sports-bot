@@ -19,13 +19,12 @@ def test_fast_budget_sets_account2_event_lookup() -> None:
     assert "balanced-depth-v4" in text
 
 
-def test_runtime_chain_installs_fast_and_bzzoiro_point_patches() -> None:
-    text = Path('app/services/runtime_startup_chain.py').read_text(encoding='utf-8')
-    fast_idx = text.index('app.providers.odds_api_io_fast_event_account_patch')
-    exact_idx = text.index('app.services.bzzoiro_exact_offer_bridge_patch')
-    point_idx = text.index('app.services.bzzoiro_total_point_normalization_patch')
-    assert fast_idx < exact_idx
-    assert point_idx < exact_idx
+def test_runtime_chain_does_not_restore_retired_fast_and_point_patches() -> None:
+    from app.services import runtime_startup_chain
+    modules = runtime_startup_chain.MODULES
+    assert 'app.providers.odds_api_io_fast_event_account_patch' not in modules
+    assert 'app.services.bzzoiro_total_point_normalization_patch' not in modules
+    assert 'app.services.bzzoiro_exact_offer_bridge_patch' in modules
 
 
 def test_bzzoiro_total_point_normalizer_scales_soccer_totals() -> None:

@@ -39,6 +39,10 @@ def test_install_redirects_runtime_to_flat_latest_files(tmp_path, monkeypatch):
     from app.services import autonomous_accumulation_runtime as runtime
 
     export = tmp_path / ".data" / "exports"
+    # install() updates runtime globals independently of the persistence
+    # module. Record their original values for pytest teardown as well.
+    for name in ("OUT", "COVERAGE", "COVERAGE_LEDGER", "PREDICTION_LEDGER", "LATEST", "_append"):
+        monkeypatch.setattr(runtime, name, getattr(runtime, name))
     monkeypatch.setattr(persistence, "_INSTALLED", False)
     monkeypatch.setattr(persistence, "EXPORT", export)
     monkeypatch.setattr(persistence, "LEGACY_OUT", export / "autonomous-accumulation")

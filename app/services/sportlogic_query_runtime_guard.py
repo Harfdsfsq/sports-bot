@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """SportLogic request guard.
 
 The SportLogic API documentation uses ``date_from`` / ``date_to`` on
@@ -14,11 +12,12 @@ calendar day.  Stale/default rows are logged and skipped instead of poisoning th
 SportLogic fixture cache.
 """
 
+from __future__ import annotations
+
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-UTC = timezone.utc
 PATCH_MARKER = "_harizon_sportlogic_query_guard_v3"
 
 
@@ -334,7 +333,7 @@ def install() -> bool:
     except Exception:
         return False
     cls = getattr(module, "SportLogicProvider", None)
-    if cls is None or getattr(cls, PATCH_MARKER, False):
+    if cls is None or getattr(cls, "RETIRED", False) or getattr(cls, PATCH_MARKER, False):
         return False
 
     original_load = getattr(cls, "_load_fixtures_for_matches", None)

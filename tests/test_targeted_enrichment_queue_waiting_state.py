@@ -4,7 +4,18 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import pytest
+
 from app.services import targeted_enrichment_queue as q
+
+
+@pytest.fixture(autouse=True)
+def isolated_artifacts(tmp_path, monkeypatch):
+    # The module snapshots its root during import. A chdir alone can read
+    # historical repository artifacts instead of fixtures.
+    monkeypatch.setattr(q, "ROOT", tmp_path)
+    monkeypatch.setattr(q, "EXPORT_DIR", tmp_path / ".data" / "exports")
+    monkeypatch.setattr(q, "DAY_INV_DIR", tmp_path / ".data" / "day_inventory")
 
 
 @dataclass
@@ -36,6 +47,18 @@ def test_load_waiting_line_movement_from_truth_and_lifecycle(tmp_path, monkeypat
                     "line_movement_status": "awaiting_next_run",
                     "kickoff_utc": "2026-05-29T14:00:00+00:00",
                 },
+                "confirmed": {
+                    "match_key": "soccer|e|f|2026-05-29",
+                    "line_movement_status": "movement_confirmed",
+                    "status": "line_movement_confirmed",
+                    "kickoff_utc": "2026-05-29T14:00:00+00:00",
+                },
+                "declined": {
+                    "match_key": "soccer|g|h|2026-05-29",
+                    "line_movement_status": "movement_declined",
+                    "last_value_ok": True,
+                    "kickoff_utc": "2026-05-29T14:00:00+00:00",
+                },
                 "y": {
                     "match_key": "soccer|stale|d|2026-05-26",
                     "line_movement_status": "awaiting_next_run",
@@ -49,6 +72,8 @@ def test_load_waiting_line_movement_from_truth_and_lifecycle(tmp_path, monkeypat
     assert "soccer|a|b|2026-05-29" in keys
     assert "soccer|c|d|2026-05-29" in keys
     assert "soccer|stale|d|2026-05-26" not in keys
+    assert "soccer|e|f|2026-05-29" not in keys
+    assert "soccer|g|h|2026-05-29" not in keys
 
 
 def test_context_source_index_by_match_is_counted(tmp_path, monkeypatch):

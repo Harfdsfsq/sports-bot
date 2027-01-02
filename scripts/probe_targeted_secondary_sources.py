@@ -1,30 +1,24 @@
-from __future__ import annotations
+"""Opt-in, bounded secondary-provider fixture diagnostics.
 
-"""Tiny per-run probes for secondary odds/context providers.
-
-Probe-only: no publication decisions are changed directly here.  The companion
-``merge_targeted_secondary_context.py`` can turn successful fixture matches into
-context-source evidence before controlled fallback evaluates candidates.
-
-Important runtime rule: probe targets must be *active/upcoming* rows from the
-current runtime top-up/day inventory.  Near-miss ledgers are useful for priority,
-but stale rows from yesterday or already-started matches should not spend quota
-or create context evidence that cannot be merged into the current truth roster.
+A matched fixture is not sporting context. Never promote these observations
+to readiness or publication evidence; actual context is fetched and verified
+by the native runner.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
 import os
 import re
 import unicodedata
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
 
-UTC = timezone.utc
 ROOT = Path('.').resolve()
 EXPORT = ROOT / '.data' / 'exports'
 OUT = EXPORT / 'latest-targeted-secondary-provider-probe.json'
@@ -128,9 +122,15 @@ def row_date(row: dict[str, Any]) -> str:
 
 def kickoff_dt(row: dict[str, Any]) -> datetime | None:
     value = metric(row, 'commence_time', 'kickoff_utc', 'start_time', 'kickoff', 'event_date', 'date')
+    if not value and isinstance(row.get('fixture'), dict):
+        value = row['fixture'].get('date')
     if isinstance(value, dict):
         value = value.get('date') or value.get('datetime')
-    return parse_dt(value)
+    try:
+        dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except (ValueError, TypeError):
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo is not None else None
 
 
 def norm_name(value: Any) -> str:
@@ -237,18 +237,15 @@ def target_match_key(row: dict[str, Any]) -> str:
         return value
     home = str(metric(row, 'home_team', 'home') or '').strip().lower()
     away = str(metric(row, 'away_team', 'away') or '').strip().lower()
-    date = str(metric(row, 'commence_time', 'kickoff_utc', 'start_time') or '')[:10] or row_date(row)
+    kickoff = kickoff_dt(row)
+    date = kickoff.astimezone(app_tz()).date().isoformat() if kickoff else ''
     return f'soccer|{home}|{away}|{date}'
 
 
 def active_inventory_rows(limit: int = 300) -> list[dict[str, Any]]:
     date = target_date()
     paths = [
-        DAY_INV / f'runtime_topup_roster_{date}.json',
         DAY_INV / f'{date}.json',
-        DAY_INV / 'current.json',
-        DAY_INV / 'latest.json',
-        DAY_INV / 'today.json',
     ]
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -260,7 +257,8 @@ def active_inventory_rows(limit: int = 300) -> list[dict[str, Any]]:
             key = target_match_key(row)
             if not key or key in seen:
                 continue
-            if row_date(row) not in {'', date, (now_utc() + timedelta(days=1)).astimezone(app_tz()).date().isoformat()}:
+            kickoff = kickoff_dt(row)
+            if kickoff is None or kickoff.astimezone(app_tz()).date().isoformat() != date:
                 continue
             seen.add(key)
             out.append(row)
@@ -281,59 +279,35 @@ def active_indexes() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any
         ident = identity(home, away, date)
         if ident:
             by_identity.setdefault(ident, row)
-            by_identity.setdefault(identity(away, home, date), row)
     return by_key, by_identity
 
 
 def is_upcoming(row: dict[str, Any], *, now: datetime, max_hours: float) -> bool:
     dt = kickoff_dt(row)
-    if dt is None:
-        # Keep undated rows only when they are already tied to active inventory.
-        return True
-    delta_h = (dt - now).total_seconds() / 3600.0
-    grace_min = as_int(os.getenv('SECONDARY_PROVIDER_PROBE_STARTED_GRACE_MINUTES'), 10)
-    return delta_h >= -(grace_min / 60.0) and delta_h <= max_hours
+    return dt is not None and 0 < (dt - now).total_seconds() / 3600 <= max_hours
+
+
+def fixture_identity(row: dict[str, Any]) -> tuple[str, str, datetime] | None:
+    home, away = map(norm_name, name_parts(row))
+    kickoff = kickoff_dt(row)
+    if not home or not away or home == away or kickoff is None:
+        return None
+    return home, away, kickoff
 
 
 def normalize_to_active_row(row: dict[str, Any], by_key: dict[str, dict[str, Any]], by_identity: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
-    key = target_match_key(row)
-    if key in by_key:
-        active = by_key[key]
-        merged = {**row}
-        merged.setdefault('home_team', active.get('home_team') or active.get('home'))
-        merged.setdefault('away_team', active.get('away_team') or active.get('away'))
-        merged.setdefault('commence_time', active.get('commence_time') or active.get('kickoff_utc') or active.get('start_time'))
-        merged['match_key'] = target_match_key(active)
-        return merged
-    home, away = name_parts(row)
-    date = row_date(row) or str(metric(row, 'commence_time', 'kickoff_utc', 'start_time') or '')[:10]
-    for ident in (identity(home, away, date), identity(away, home, date)):
-        active = by_identity.get(ident)
-        if active:
-            merged = {**row}
-            merged.setdefault('home_team', active.get('home_team') or active.get('home'))
-            merged.setdefault('away_team', active.get('away_team') or active.get('away'))
-            merged.setdefault('commence_time', active.get('commence_time') or active.get('kickoff_utc') or active.get('start_time'))
-            merged['match_key'] = target_match_key(active)
-            return merged
-    # Alias fallback: provider/candidate names often drop suffixes like CF/SD or accents.
-    # Use token intersection only inside the already-scoped active inventory.
-    th, ta = tokens(home), tokens(away)
-    for active in by_key.values():
-        ah, aa = name_parts(active)
-        adate = row_date(active) or str(metric(active, 'commence_time', 'kickoff_utc', 'start_time') or '')[:10]
-        if date and adate and date != adate:
-            continue
-        direct = th.intersection(tokens(ah)) and ta.intersection(tokens(aa))
-        swapped = th.intersection(tokens(aa)) and ta.intersection(tokens(ah))
-        if direct or swapped:
-            merged = {**row}
-            merged.setdefault('home_team', active.get('home_team') or active.get('home'))
-            merged.setdefault('away_team', active.get('away_team') or active.get('away'))
-            merged.setdefault('commence_time', active.get('commence_time') or active.get('kickoff_utc') or active.get('start_time'))
-            merged['match_key'] = target_match_key(active)
-            return merged
-    return None
+    ident = fixture_identity(row)
+    if ident is None:
+        return None
+    explicit = str(metric(row, 'match_key', 'canonical_match_id') or '').strip()
+    matches = [
+        active for active in by_key.values()
+        if fixture_identity(active) == ident
+        and (not explicit or explicit == target_match_key(active))
+    ]
+    if len(matches) != 1:
+        return None
+    return {**row, 'match_key': target_match_key(matches[0])}
 
 
 def target_rows(limit: int = 8) -> list[dict[str, Any]]:
@@ -396,7 +370,7 @@ class ProbeBudget:
         self.errors: list[str] = []
 
     def can(self) -> bool:
-        return not self.stopped and (self.limit <= 0 or self.used < self.limit)
+        return not self.stopped and self.used < self.limit
 
     async def get(self, client: httpx.AsyncClient, url: str, *, headers: dict[str, str] | None = None, params: dict[str, Any] | None = None) -> Any:
         if not self.can():
@@ -408,14 +382,14 @@ class ProbeBudget:
             if resp.status_code == 429 or resp.status_code >= 500:
                 self.stopped = True
             if resp.status_code >= 400:
-                self.errors.append(f'{resp.status_code}:{resp.text[:220]}')
+                self.errors.append(f'http_{resp.status_code}')
                 return None
             try:
                 return resp.json()
             except Exception:
-                return {'_text_preview': resp.text[:500]}
+                return None
         except Exception as exc:
-            self.errors.append(f'{type(exc).__name__}: {exc}')
+            self.errors.append(type(exc).__name__)
             self.stopped = True
             return None
 
@@ -445,42 +419,54 @@ def kickoff_date(row: dict[str, Any]) -> str:
     return text[:10] if len(text) >= 10 else ''
 
 
-def matched_contexts(rows: list[dict[str, Any]], targets: list[dict[str, Any]], provider: str) -> list[dict[str, Any]]:
+def matched_fixtures(rows: list[dict[str, Any]], targets: list[dict[str, Any]], provider: str) -> list[dict[str, Any]]:
+    """Only exact ordered teams, explicit event ID and identical aware kickoff."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     active_keys, active_idents = active_indexes()
-    for t in targets:
-        normalized_t = normalize_to_active_row(t, active_keys, active_idents) or t
-        th, ta = name_parts({'home_team': metric(normalized_t, 'home_team', 'home'), 'away_team': metric(normalized_t, 'away_team', 'away')})
-        if not th or not ta:
+    for target in targets:
+        normalized = normalize_to_active_row(target, active_keys, active_idents) if active_keys else target
+        if normalized is None:
             continue
-        th_tokens = tokens(th)
-        ta_tokens = tokens(ta)
-        t_date = str(metric(normalized_t, 'commence_time', 'kickoff_utc', 'start_time') or '')[:10] or row_date(normalized_t)
+        ident = fixture_identity(normalized)
+        if ident is None:
+            continue
+        matches: dict[str, dict[str, Any]] = {}
         for row in rows:
-            rh, ra = name_parts(row)
-            if not rh or not ra:
+            if fixture_identity(row) != ident:
                 continue
-            same_date = not t_date or not kickoff_date(row) or kickoff_date(row) == t_date
-            direct = th_tokens.intersection(tokens(rh)) and ta_tokens.intersection(tokens(ra))
-            swapped = th_tokens.intersection(tokens(ra)) and ta_tokens.intersection(tokens(rh))
-            if same_date and (direct or swapped):
-                mk = target_match_key(normalized_t)
-                if mk and mk not in seen:
-                    seen.add(mk)
-                    out.append({
-                        'match_key': mk,
-                        'home_team': metric(normalized_t, 'home_team', 'home'),
-                        'away_team': metric(normalized_t, 'away_team', 'away'),
-                        'kickoff_utc': metric(normalized_t, 'commence_time', 'kickoff_utc', 'start_time'),
-                        'provider': provider,
-                        'provider_event_id': row.get('id') or row.get('event_key') or (row.get('fixture', {}).get('id') if isinstance(row.get('fixture'), dict) else None),
-                        'provider_league': row.get('league'),
-                        'provider_country': row.get('country'),
-                        'provider_date': row.get('date') or row.get('event_date'),
-                    })
-                break
-    return out
+            fixture = row.get('fixture') if isinstance(row.get('fixture'), dict) else {}
+            event_id = row.get('id') or row.get('event_key') or fixture.get('id')
+            if event_id and not isinstance(event_id, bool):
+                matches[str(event_id)] = row
+        if len(matches) != 1:
+            continue
+        event_id, row = next(iter(matches.items()))
+        mk = target_match_key(normalized)
+        if not mk or mk in seen:
+            continue
+        seen.add(mk)
+        out.append({
+            'match_key': mk,
+            'home_team': metric(normalized, 'home_team', 'home'),
+            'away_team': metric(normalized, 'away_team', 'away'),
+            'kickoff_utc': ident[2].isoformat(),
+            'provider': provider,
+            'provider_event_id': event_id,
+            'evidence_kind': 'fixture_only',
+            'sporting_context_verified': False,
+        })
+    # Reused provider IDs across multiple target fixtures are ambiguous.
+    counts: dict[str, int] = {}
+    for item in out:
+        key = item['provider_event_id']
+        counts[key] = counts.get(key, 0) + 1
+    return [item for item in out if counts[item['provider_event_id']] == 1]
+
+
+def matched_contexts(rows: list[dict[str, Any]], targets: list[dict[str, Any]], provider: str) -> list[dict[str, Any]]:
+    """Deprecated compatibility API: fixture probes supply no sporting context."""
+    return []
 
 
 async def probe_highlightly(client: httpx.AsyncClient, targets: list[dict[str, Any]]) -> dict[str, Any]:
@@ -504,8 +490,8 @@ async def probe_highlightly(client: httpx.AsyncClient, targets: list[dict[str, A
     for d in dates:
         payload = await budget.get(client, f'{base}/matches', headers=headers, params={'date': d, 'limit': 100, 'timezone': 'Etc/UTC'})
         rows.extend(extract_rows(payload))
-    contexts = matched_contexts(rows, targets, 'highlightly')
-    result.update({'requests': budget.used, 'http_statuses': budget.http_statuses, 'errors': budget.errors, 'matches_seen': len(rows), 'samples': rows[:3], 'matched_contexts': contexts})
+    contexts = matched_fixtures(rows, targets, 'highlightly')
+    result.update({'requests': budget.used, 'http_statuses': budget.http_statuses, 'errors': budget.errors, 'matches_seen': len(rows), 'samples': rows[:3], 'matched_fixtures': contexts})
     result['matched_targets'] = len(contexts)
     if contexts and budget.can() and os.getenv('HIGHLIGHTLY_PROBE_ODDS', 'false').lower() in {'1', 'true', 'yes', 'on'}:
         event_id = contexts[0].get('provider_event_id')
@@ -532,10 +518,13 @@ async def probe_allsportsapi(client: httpx.AsyncClient, targets: list[dict[str, 
     for d in dates:
         payload = await budget.get(client, base, params={'met': 'Fixtures', 'APIkey': key, 'from': d, 'to': d, 'timezone': 'UTC'})
         rows.extend(extract_rows(payload.get('result') if isinstance(payload, dict) else payload))
-    contexts = matched_contexts(rows, targets, 'allsportsapi')
-    result['fixtures_seen'] = len(rows); result['matched_targets'] = len(contexts); result['matched_contexts'] = contexts; result['samples'] = rows[:3]
-    if rows and budget.can() and os.getenv('ALLSPORTSAPI_PROBE_ODDS', 'false').lower() in {'1', 'true', 'yes', 'on'}:
-        event_id = str(rows[0].get('event_key') or rows[0].get('match_id') or '')
+    contexts = matched_fixtures(rows, targets, 'allsportsapi')
+    result['fixtures_seen'] = len(rows)
+    result['matched_targets'] = len(contexts)
+    result['matched_fixtures'] = contexts
+    result['samples'] = rows[:3]
+    if contexts and budget.can() and os.getenv('ALLSPORTSAPI_PROBE_ODDS', 'false').lower() in {'1', 'true', 'yes', 'on'}:
+        event_id = contexts[0]['provider_event_id']
         if event_id:
             odds_payload = await budget.get(client, base, params={'met': 'Odds', 'APIkey': key, 'matchId': event_id})
             result['odds_probe_rows'] = len(extract_rows(odds_payload.get('result') if isinstance(odds_payload, dict) else odds_payload))
@@ -560,12 +549,12 @@ async def probe_api_football(client: httpx.AsyncClient, targets: list[dict[str, 
     for d in dates:
         payload = await budget.get(client, f'{base}/fixtures', headers=headers, params={'date': d})
         rows.extend(extract_rows(payload))
-    contexts = matched_contexts(rows, targets, 'api_football')
-    result['fixtures_seen'] = len(rows); result['matched_targets'] = len(contexts); result['matched_contexts'] = contexts; result['samples'] = rows[:3]
-    fixture_id = ''
-    if rows:
-        fixture = rows[0].get('fixture') if isinstance(rows[0].get('fixture'), dict) else {}
-        fixture_id = str(fixture.get('id') or rows[0].get('fixture_id') or '')
+    contexts = matched_fixtures(rows, targets, 'api_football')
+    result['fixtures_seen'] = len(rows)
+    result['matched_targets'] = len(contexts)
+    result['matched_fixtures'] = contexts
+    result['samples'] = rows[:3]
+    fixture_id = contexts[0]['provider_event_id'] if contexts else ''
     if fixture_id and budget.can() and os.getenv('API_FOOTBALL_PROBE_DETAILS', 'false').lower() in {'1', 'true', 'yes', 'on'}:
         stats_payload = await budget.get(client, f'{base}/fixtures/statistics', headers=headers, params={'fixture': fixture_id})
         result['statistics_probe_rows'] = len(extract_rows(stats_payload))
@@ -585,14 +574,14 @@ def reusable_payload() -> dict[str, Any] | None:
         return None
     run_id = current_run_id()
     payload = load_json(RUN_CACHE, {})
-    if run_id and isinstance(payload, dict) and str(payload.get('github_run_id') or '') == run_id:
+    if run_id and isinstance(payload, dict) and payload.get('schema') == 'fixture_diagnostics_v1' and str(payload.get('github_run_id') or '') == run_id and payload.get('github_run_attempt') == os.getenv('GITHUB_RUN_ATTEMPT', ''):
         write_json(OUT, payload)
         return payload
     return None
 
 
 async def main_async() -> int:
-    if os.getenv('EXTERNAL_SIGNAL_PROBES_ENABLED', 'true').lower() not in {'1', 'true', 'yes', 'on', 'force'}:
+    if os.getenv('SECONDARY_PROVIDER_FIXTURE_DIAGNOSTICS_ENABLED', 'false').lower() not in {'1', 'true', 'yes', 'on'} or os.getenv('EXTERNAL_SIGNAL_PROBES_ENABLED', 'false').lower() not in {'1', 'true', 'yes', 'on', 'force'}:
         write_json(OUT, {'status': 'disabled'})
         return 0
     cached = reusable_payload()
@@ -600,6 +589,9 @@ async def main_async() -> int:
         print(json.dumps(cached, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
     targets = target_rows(as_int(os.getenv('SECONDARY_PROVIDER_PROBE_TARGET_LIMIT'), 8))
+    if not targets:
+        write_json(OUT, {'status': 'no_targets', 'target_count': 0})
+        return 0
     async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
         results = await asyncio.gather(
             probe_highlightly(client, targets),
@@ -609,6 +601,8 @@ async def main_async() -> int:
     payload = {
         'status': 'ok',
         'github_run_id': current_run_id(),
+        'github_run_attempt': os.getenv('GITHUB_RUN_ATTEMPT', ''),
+        'schema': 'fixture_diagnostics_v1',
         'created_at_utc': now_utc().isoformat(),
         'target_count': len(targets),
         'target_sample': [
@@ -619,8 +613,8 @@ async def main_async() -> int:
         'notes': [
             'Probe-only: no publication decisions are changed directly.',
             'All limits are per-run; any 429/5xx stops that provider for this probe only.',
-            'Matched fixture rows can be merged as context evidence by merge_targeted_secondary_context.py.',
-            'Targets are filtered to active/upcoming runtime inventory rows so stale near-misses do not spend quota or create unmergeable context keys.',
+            'Matched fixture rows are diagnostics only, not sporting context.',
+            'Targets are filtered to upcoming dated inventory rows, without fuzzy aliases.',
         ],
     }
     write_json(OUT, payload)

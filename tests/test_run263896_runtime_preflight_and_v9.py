@@ -68,3 +68,28 @@ def test_prediction_ledger_records_runtime_error(tmp_path, monkeypatch):
     rows = mod.collect_current_rows()
     assert rows and rows[0]["status"] == "runtime_error"
     assert "runtime_preflight_apply_phase_policy_missing" in rows[0]["reasons"]
+
+
+def test_terminal_error_is_not_hidden_by_unrelated_fallback_rows(tmp_path, monkeypatch):
+    mod = load_module(Path("scripts/update_prediction_ledger.py"), "ledger_generic_error_test")
+    monkeypatch.setenv("GITHUB_RUN_ID", "124")
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    log = exports / "latest-run-bot.log"
+    log.write_text("Traceback (most recent call last):\nRuntimeError: simulated terminal failure\n", encoding="utf-8")
+    (exports / "latest-controlled-fallback-report.json").write_text(json.dumps({"candidates_seen": 12, "created_at_utc": "2020-01-01T00:00:00Z"}))
+    monkeypatch.setattr(mod, "RUN_LOG", log)
+    monkeypatch.setattr(mod, "EXPORT_DIR", exports)
+    rows, audit = mod.collect_current_rows_with_audit()
+    assert rows[0]["status"] == "runtime_error"
+    assert audit["prediction_rows"] == 0
+    assert audit["runtime_error_rows"] == 1
+    assert not mod.is_coverage_only_ledger_row(rows[0])
+
+
+def test_handled_traceback_followed_by_progress_is_not_terminal(tmp_path):
+    from app.services.runtime_error_diagnostics import runtime_error_from_log
+
+    log = tmp_path / "latest-run-bot.log"
+    log.write_text("Traceback (most recent call last):\nRuntimeError: temporary failure\nrunner resumed successfully\n", encoding="utf-8")
+    assert runtime_error_from_log(log) == {}

@@ -1,32 +1,15 @@
+"""Legacy dated roster scope. Native lookahead is kept separately."""
+
 from __future__ import annotations
-
-"""Restrict run-once processing to the current top day-inventory scope.
-
-The daily inventory is deliberately capped at 300 top matches.  Some runtime
-layers can still re-introduce broad provider rows after the first bootstrap
-filter (for example when day inventory rows are merged back with slightly
-different keys, or when provider-target wrappers receive an expanded match
-list).  This patch therefore scopes three boundaries:
-
-* PredictionRunner._fetch_matches output;
-* PredictionRunner._merge_day_inventory_matches output;
-* PredictionRunner._filter_matches output and provider target inputs.
-
-The allowlist is intentionally strict: exact inventory match keys plus ordered
-home/away/date identities.  It no longer adds reversed/sorted key variants,
-because those variants were too permissive and let same-day non-top rows leak
-into progressive state.
-"""
 
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
-UTC = timezone.utc
 ROOT = Path(__file__).resolve().parents[2]
 EXPORT_DIR = ROOT / ".data" / "exports"
 DAY_INV_DIR = ROOT / ".data" / "day_inventory"
@@ -90,9 +73,6 @@ def _target_date() -> str:
     explicit = str(os.getenv("DAY_INVENTORY_TARGET_DATE") or os.getenv("DAY_INVENTORY_CACHE_DATE") or "").strip()
     if explicit:
         return explicit
-    payload = _read_json(DAY_INV_DIR / "latest.json", {})
-    if isinstance(payload, dict) and payload.get("date_local"):
-        return str(payload.get("date_local"))
     return datetime.now(UTC).astimezone(_app_tz()).date().isoformat()
 
 
@@ -117,7 +97,7 @@ def _min_valid_roster_rows(max_matches: int) -> int:
 
 
 def _candidate_inventory_paths(date: str) -> list[Path]:
-    return [DAY_INV_DIR / f"{date}.json", DAY_INV_DIR / "current.json", DAY_INV_DIR / "latest.json", DAY_INV_DIR / "today.json"]
+    return [DAY_INV_DIR / f"{date}.json"]
 
 
 def _rows_from_inventory_path(path: Path, date: str, max_matches: int, *, allow_cross_date: bool = False) -> list[dict[str, Any]]:
@@ -127,7 +107,7 @@ def _rows_from_inventory_path(path: Path, date: str, max_matches: int, *, allow_
     if allow_cross_date:
         rows = [r for r in payload.get("matches", []) if isinstance(r, dict)]
     else:
-        rows = [r for r in payload.get("matches", []) if isinstance(r, dict) and (_row_date(r) in {"", date})]
+        rows = [r for r in payload.get("matches", []) if isinstance(r, dict) and (_row_date(r) == date)]
     return rows[:max_matches]
 
 
@@ -147,7 +127,7 @@ def _best_source_inventory(date: str, max_matches: int) -> tuple[Path | None, li
 def _write_frozen_roster(date: str, max_matches: int, rows: list[dict[str, Any]], source_path: Path | None, *, reason: str) -> dict[str, Any]:
     frozen = _frozen_roster_path(date)
     now = datetime.now(UTC).isoformat()
-    frozen_payload = {
+    frozen_payload: dict[str, Any] = {
         "version": "frozen_day_inventory_roster_v2_min_valid",
         "date_local": date,
         "created_at_utc": now,
@@ -162,10 +142,7 @@ def _write_frozen_roster(date: str, max_matches: int, rows: list[dict[str, Any]]
         ],
     }
     _write_json(frozen, frozen_payload)
-    try:
-        _write_json(EXPORT_DIR / "latest-day-inventory-frozen-roster.json", {k: v for k, v in frozen_payload.items() if k != "matches"} | {"frozen_rows": len(frozen_payload["matches"])})
-    except Exception:
-        pass
+    _write_json(EXPORT_DIR / "latest-day-inventory-frozen-roster.json", {k: v for k, v in frozen_payload.items() if k != "matches"} | {"frozen_rows": len(frozen_payload["matches"])})
     return {"enabled": True, "path": str(frozen), "created": True, "rows": len(frozen_payload["matches"]), "source_path": str(source_path) if source_path else None, "reason": reason}
 
 
@@ -178,7 +155,7 @@ def _ensure_frozen_roster(date: str, max_matches: int) -> dict[str, Any]:
     existing = _read_json(frozen, {})
     existing_rows = []
     if isinstance(existing, dict) and str(existing.get("date_local") or "") == date and isinstance(existing.get("matches"), list):
-        existing_rows = [r for r in existing.get("matches", []) if isinstance(r, dict) and (_row_date(r) in {"", date})]
+        existing_rows = [r for r in existing.get("matches", []) if isinstance(r, dict) and (_row_date(r) == date)]
 
     if existing_rows:
         # Keep a normal frozen roster.  Repair only pathological tiny rosters when
@@ -229,9 +206,7 @@ def _is_future_match(match: Any, now_utc: Any, *, window_hours: float | None = N
     lead = (dt - now).total_seconds() / 60.0
     if lead < min_lead_minutes:
         return False
-    if window_hours is not None and lead > float(window_hours) * 60.0:
-        return False
-    return True
+    return not (window_hours is not None and lead > float(window_hours) * 60.0)
 
 
 def _future_count(matches: list[Any], now_utc: Any, *, window_hours: float | None = None, min_lead_minutes: float = 0.0) -> int:
@@ -314,7 +289,7 @@ def _parse_dt(value: Any) -> datetime | None:
             text = text[:-1] + "+00:00"
         dt = datetime.fromisoformat(text)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
+            return None
         return dt.astimezone(UTC)
     except Exception:
         return None
@@ -341,18 +316,10 @@ def _local_date_from_any(value: Any) -> str:
 
 
 def _row_date(row: dict[str, Any]) -> str:
-    for key in ("date_local", "kickoff_utc", "commence_time", "start_time", "kickoff"):
-        value = row.get(key)
-        if not value:
-            continue
-        if key == "date_local" and re.match(r"^20\d\d-\d\d-\d\d$", str(value)):
-            return str(value)
-        date = _local_date_from_any(value)
-        if date:
-            return date
-    key = str(row.get("match_key") or row.get("canonical_match_id") or "")
-    match = re.search(r"(20\d\d-\d\d-\d\d)", key)
-    return match.group(1) if match else ""
+    kickoff = row.get("kickoff_utc") or row.get("commence_time") or row.get("start_time") or row.get("kickoff") or row.get("kickoff_local")
+    date = _local_date_from_any(kickoff)
+    explicit = row.get("date_local")
+    return date if date and (not explicit or explicit == date) else ""
 
 
 def _match_key(match: Any) -> str:
@@ -405,16 +372,10 @@ def _inventory_scope() -> tuple[dict[str, set[str]], dict[str, Any]]:
     date = _target_date()
     max_matches = max(1, _to_int(os.getenv("TOP_INVENTORY_RUNTIME_MAX_MATCHES") or os.getenv("DAY_INVENTORY_MAX_MATCHES") or os.getenv("DAY_INVENTORY_TARGET_SIZE") or 300, 300))
     freeze_report = _ensure_frozen_roster(date, max_matches)
-    topup_path, topup_rows, topup_report = _valid_runtime_topup_rows(date, max_matches)
-    candidate_paths: list[tuple[Path, bool, dict[str, Any]]] = []
-    if topup_path is not None and topup_rows:
-        candidate_paths.append((topup_path, True, {"runtime_topup": topup_report}))
-    candidate_paths.extend([
+    candidate_paths: list[tuple[Path, bool, dict[str, Any]]] = [
         (_frozen_roster_path(date), False, {}),
         (DAY_INV_DIR / f"{date}.json", False, {}),
-        (DAY_INV_DIR / "current.json", False, {}),
-        (DAY_INV_DIR / "latest.json", False, {}),
-    ])
+    ]
     for path, allow_cross_date, path_extra in candidate_paths:
         rows = _rows_from_inventory_path(path, date, max_matches, allow_cross_date=allow_cross_date)
         if not rows:
@@ -474,7 +435,7 @@ def _dedupe_scoped(matches: list[Any], max_matches: int) -> list[Any]:
 
 def _filter_matches(matches: list[Any], scope: dict[str, set[str]], max_matches: int) -> list[Any]:
     if not scope.get("direct_keys") and not scope.get("identities"):
-        return matches[:max_matches] if max_matches > 0 else matches
+        return []
     return _dedupe_scoped([m for m in matches if _in_scope(m, scope)], max_matches)
 
 
@@ -521,33 +482,23 @@ def _scope_result(stage: str, matches: list[Any], *, extra: dict[str, Any] | Non
     now_value = _coerce_utc(now_utc) or datetime.now(UTC)
     scope, info = _inventory_scope()
     max_matches = int(info.get("max_matches") or 300)
-    filtered = _filter_matches(matches, scope, max_matches)
-    fail_open_min = max(1, _to_int(os.getenv("TOP_INVENTORY_RUNTIME_FAIL_OPEN_MIN_MATCHES") or 20, 20))
-    min_future = _runtime_min_future_rows()
-    topup_report: dict[str, Any] = {}
+    dated = [match for match in matches if _match_date(match) == info.get("date_local")]
+    filtered = _filter_matches(dated, scope, max_matches)
     raw_future = _future_count(matches, now_value, window_hours=_runtime_window_hours())
     filtered_future = _future_count(filtered, now_value, window_hours=_runtime_window_hours())
-    if stage in {"fetch_matches", "merge_day_inventory"} and raw_future >= min_future and filtered_future < min_future:
-        topup_report = _write_runtime_topup_roster(str(info.get("date_local") or _target_date()), max_matches, matches, now_value, reason=f"rolling_topup_from_{stage}:filtered_future={filtered_future};raw_future={raw_future}")
-        if topup_report.get("created"):
-            scope, info = _inventory_scope()
-            max_matches = int(info.get("max_matches") or 300)
-            filtered = _filter_matches(matches, scope, max_matches)
-            filtered_future = _future_count(filtered, now_value, window_hours=_runtime_window_hours())
-    used_fail_open = bool((scope.get("direct_keys") or scope.get("identities")) and matches and len(filtered) < fail_open_min and filtered_future < min_future)
-    final_matches = matches[:max_matches] if used_fail_open and max_matches > 0 else (matches if used_fail_open else filtered)
-    prune_report = _prune_progressive_state_to_scope(scope, info, stage)
+    final_matches = filtered
+    prune_report = _prune_progressive_state_to_scope(scope, info, stage) if info.get("allowlist_keys") else {"progressive_pruned": 0, "progressive_kept": None}
     report = {
         **info,
         "enabled": True,
         "input_matches": len(matches),
         "output_matches": len(final_matches),
         "filtered_out": max(0, len(matches) - len(final_matches)),
-        "fail_open": used_fail_open,
-        "fail_open_min_matches": fail_open_min,
+        "fail_open": False,
+        "wrong_date_or_unverified_kickoff": len(matches) - len(dated),
         "raw_future_matches": raw_future,
         "filtered_future_matches": filtered_future,
-        "runtime_topup_report": topup_report,
+        "runtime_topup_report": {"created": False, "reason": "native_registry_separate_lookahead"},
         **prune_report,
     }
     if extra:
@@ -567,7 +518,7 @@ def _direct_day_inventory_matches(self: Any, now_utc: Any) -> tuple[list[Any], d
     hard-caps to TOP_INVENTORY_RUNTIME_MAX_MATCHES/DAY_INVENTORY_MAX_MATCHES.
     """
     try:
-        from app.schemas import Match
+        from app.schemas import Match, SportKey
         from app.utils import canonicalize_league_name, canonicalize_team_name, parse_datetime
     except Exception as exc:
         return [], {"enabled": False, "reason": f"import_error:{type(exc).__name__}: {exc}"}
@@ -575,11 +526,8 @@ def _direct_day_inventory_matches(self: Any, now_utc: Any) -> tuple[list[Any], d
     date = _target_date()
     max_matches = max(1, _to_int(os.getenv("TOP_INVENTORY_RUNTIME_MAX_MATCHES") or os.getenv("DAY_INVENTORY_MAX_MATCHES") or os.getenv("DAY_INVENTORY_TARGET_SIZE") or 300, 300))
     freeze_report = _ensure_frozen_roster(date, max_matches)
-    topup_path, topup_rows, topup_report = _valid_runtime_topup_rows(date, max_matches)
-    paths: list[tuple[Path, bool]] = []
-    if topup_path is not None and topup_rows:
-        paths.append((topup_path, True))
-    paths.extend([(_frozen_roster_path(date), False), (DAY_INV_DIR / f"{date}.json", False), (DAY_INV_DIR / "current.json", False), (DAY_INV_DIR / "latest.json", False), (DAY_INV_DIR / "today.json", False)])
+    topup_report = {"valid": False, "reason": "native_registry_separate_lookahead"}
+    paths = [(_frozen_roster_path(date), False), (DAY_INV_DIR / f"{date}.json", False)]
     stats: dict[str, Any] = {"enabled": True, "date_local": date, "path": None, "rows_seen": 0, "loaded": 0, "skipped_wrong_date": 0, "skipped_invalid": 0, "max_matches": max_matches, "source": "direct_day_inventory_file", "frozen_roster": freeze_report, "runtime_topup": topup_report}
     rows: list[dict[str, Any]] = []
     selected_path: Path | None = None
@@ -598,7 +546,7 @@ def _direct_day_inventory_matches(self: Any, now_utc: Any) -> tuple[list[Any], d
     stats["rows_seen"] = len(rows)
     out: list[Any] = []
     for row in rows[:max_matches]:
-        if not allow_selected_cross_date and _row_date(row) not in {"", date}:
+        if not allow_selected_cross_date and _row_date(row) != date:
             stats["skipped_wrong_date"] += 1
             continue
         kickoff_raw = row.get("kickoff_utc") or row.get("commence_time") or row.get("start_time") or row.get("kickoff") or row.get("kickoff_local")
@@ -629,11 +577,15 @@ def _direct_day_inventory_matches(self: Any, now_utc: Any) -> tuple[list[Any], d
             or str(source_ids.get("odds_api_io") or source_ids.get("bzzoiro") or source_ids.get("football_data") or source_ids.get("thesportsdb") or "").strip()
             or str(row.get("match_key") or row.get("canonical_match_id") or "").strip()
         )
+        sport_key = row.get("sport_key") or "soccer"
+        if sport_key not in {"soccer", "basketball", "baseball", "icehockey"}:
+            stats["skipped_invalid"] += 1
+            continue
         try:
             out.append(Match(
                 source="day_inventory",
                 source_event_id=source_event_id,
-                sport_key=str(row.get("sport_key") or "soccer"),
+                sport_key=cast(SportKey, sport_key),
                 league_name=league,
                 home_team=home,
                 away_team=away,
@@ -656,8 +608,6 @@ def _authoritative_inventory_matches(self: Any, now_utc: Any) -> tuple[list[Any]
 
     direct_matches, direct_stats = _direct_day_inventory_matches(self, now_utc)
     if direct_matches:
-        if _future_count(direct_matches, now_utc, window_hours=_runtime_window_hours()) < _runtime_min_future_rows() and not (direct_stats.get("runtime_topup") or {}).get("valid"):
-            return [], {"enabled": True, "reason": "direct_day_inventory_stale_no_future", "loaded": len(direct_matches), "scoped": 0, **direct_stats}
         scope, info = _inventory_scope()
         scoped = _filter_matches(direct_matches, scope, int(info.get("max_matches") or 300))
         return scoped, {"enabled": True, "reason": "direct_day_inventory", "loaded": len(direct_matches), "scoped": len(scoped), **info, **direct_stats}
@@ -705,7 +655,7 @@ def install() -> dict[str, Any]:
         return (matches, scoped_meta, *result[2:])
 
     setattr(fetch_matches_top_inventory_scoped, _MARKER, True)
-    setattr(fetch_matches_top_inventory_scoped, "_harizon_original_fetch_matches", original_fetch_matches)
+    fetch_matches_top_inventory_scoped._harizon_original_fetch_matches = original_fetch_matches  # type: ignore[attr-defined]
     PredictionRunner._fetch_matches = fetch_matches_top_inventory_scoped  # type: ignore[assignment]
 
     if callable(original_merge_inventory) and not getattr(original_merge_inventory, _MARKER, False):

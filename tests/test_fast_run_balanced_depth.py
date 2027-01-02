@@ -28,12 +28,12 @@ def test_ensure_controlled_fallback_report_script_exists() -> None:
     assert Path('scripts/ensure_controlled_fallback_report.py').exists()
 
 
-def test_fast_workflow_reapplies_fast_limits_after_quota() -> None:
-    workflow = Path('.github/workflows/run-bot-fast.yml')
-    assert workflow.exists()
-    text = workflow.read_text(encoding='utf-8')
-    quota_pos = text.index('scripts/apply_per_run_api_quota_contract.py')
-    reapply_pos = text.index('scripts/apply_fast_run_budget.py || true', quota_pos)
-    assert reapply_pos > quota_pos
-    assert 'scripts/ensure_controlled_fallback_report.py || true' in text
-    assert 'scripts/assert_fast_run_depth.py || true' in text
+def test_retired_fast_workflow_uses_same_ref_without_dispatch_permission() -> None:
+    import yaml
+
+    workflow = yaml.load(Path('.github/workflows/run-bot-fast.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    assert workflow['permissions'] == {'contents': 'read', 'actions': 'read'}
+    assert set(workflow['jobs']) == {'daily'}
+    assert workflow['jobs']['daily']['uses'] == './.github/workflows/run-bot-rules.yml'
+    assert 'steps' not in workflow['jobs']['daily']
+    assert workflow['jobs']['daily']['secrets'] == 'inherit'

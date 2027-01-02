@@ -21,7 +21,7 @@ def _write_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
-def test_fallback_pool_reads_b_cover_promotion_sample_when_rescue_is_empty(tmp_path, monkeypatch):
+def test_fallback_pool_does_not_promote_a_diagnostic_sample(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CONTROLLED_FALLBACK_REQUIRE_FRESH_ARTIFACTS", "true")
     monkeypatch.setenv("CONTROLLED_FALLBACK_FILTER_POOL_BY_TIME", "false")
@@ -51,7 +51,12 @@ def test_fallback_pool_reads_b_cover_promotion_sample_when_rescue_is_empty(tmp_p
     module = _load_module(Path(__file__).resolve().parents[1])
     pool, counts = module.load_candidate_pool()
 
+    assert pool == []
+    assert not counts.get("b_cover_value_promotion")
+    # Actual rescue candidates still enter the evaluation pool; only an
+    # aggregate promotion report is not a forecast source.
+    _write_json(tmp_path / ".data/exports/latest-rescue-candidates.json", [candidate])
+    pool, counts = module.load_candidate_pool()
     assert len(pool) == 1
     assert pool[0]["match_key"] == candidate["match_key"]
-    assert pool[0]["_candidate_source"] == "b_cover_value_promotion"
-    assert counts["b_cover_value_promotion"] == 1
+    assert pool[0]["_candidate_source"] == "latest_rescue_candidates"

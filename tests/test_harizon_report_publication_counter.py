@@ -165,3 +165,30 @@ def test_v8_candidate_lines_show_proxy_single_source_thresholds() -> None:
     assert "fact edge 4.8pp / EV 9.4% / conf 70.9" in text
     assert "min edge 8.0pp / EV 15.0% / conf 78.0" in text
     assert "xG sanity: missing (missing_xg)" in text
+
+
+def test_main_pipeline_does_not_count_diagnostic_telegram_messages():
+    count, _ = main_pipeline_sent_count(
+        summary={"telegram_messages_sent": 9, "matches_seen": 2},
+        publishable=1,
+        sent_picks_count=0,
+        sent_pending_count=0,
+    )
+    assert count == 0
+
+
+def test_fallback_does_not_count_selection_or_generic_messages():
+    from scripts.send_harizon_telegram_run_report_v5 import fallback_sent_count
+
+    assert (
+        fallback_sent_count(
+            {
+                "published": True,
+                "dry_run": False,
+                "status": "published",
+                "selected_count": 8,
+                "telegram_messages_sent": 9,
+            }
+        )
+        == 0
+    )

@@ -7,11 +7,14 @@ import sys
 from pathlib import Path
 
 
-def test_fast_workflow_keeps_app_run_mode_normal() -> None:
-    workflow = Path('.github/workflows/run-bot-fast.yml').read_text(encoding='utf-8')
-    assert 'RUN_MODE: "normal"' in workflow
-    assert 'FAST_WORKFLOW_MODE:' in workflow
-    assert 'RUN_MODE: ${{ github.event.inputs.mode' not in workflow
+def test_retired_fast_workflow_cannot_enable_live_or_legacy_mode() -> None:
+    import yaml
+
+    workflow = yaml.load(Path('.github/workflows/run-bot-fast.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    assert set(workflow['on']) == {'workflow_dispatch'}
+    assert workflow['jobs']['daily']['with'] == {'dry_run': 'true', 'price_watch_only': 'false', 'max_picks': '2'}
+    assert 'RUN_MODE:' not in str(workflow['jobs'])
+    assert 'inputs.mode' not in str(workflow['jobs'])
 
 
 def test_fast_budget_uses_harizon_fast_not_app_run_mode(tmp_path, monkeypatch) -> None:
